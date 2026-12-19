@@ -1,948 +1,1072 @@
-// Native-DPI geometric multiscale renderer for Aeviternity 2.0.
-// Shares one archival visual grammar across Galaxy, Basin (isometric relief), and Network views.
-const PAL = {
-  paper: '#f3efe6',
-  card: '#fbf9f3',
-  ink: '#142b24',
-  muted: '#5d736c',
-  rule: '#cfc6b6',
-  teal: '#1c7774',
-  tealLt: '#86c4bf',
-  tealSoft: '#d7ebe9',
-  ochre: '#b56822',
-  ochreLt: '#e3b882',
-  ochreSoft: '#f3e5d2',
-  danger: '#b23f35',
-  dangerLt: '#e09a91',
-  slate: '#495a5d',
-  aqua: '#6eb5b8',
-  aquaDeep: '#2e7d8a',
-  moss: '#5f9a6e',
-  sand: '#dfd1b3',
-  rock: '#9b9180',
+// Handcrafted sunlit pixel-art renderer for Aeviternity 2.1.
+// Extends v1 Kestrel Sound's painted pixel craft across every scale on a full-bleed
+// aspect-correct pixel buffer: Bayer-dithered plasma -> 2-arm spiral nebula sky ->
+// rich 32x32 isometric islands driven strictly by live aevum-kernel/2.0 state.
+let pxCtx;
+const BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+
+const pBox = (x, y, w, h, c) => {
+  pxCtx.fillStyle = c;
+  pxCtx.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
 };
+const pDot = (x, y, c) => pBox(x, y, 1, 1, c);
 
-const TIER_NAMES = [
-  'Bare',
-  'RAF closed',
-  'Replicators',
-  'Cooperation',
-  'Predictive',
-  'Cultural',
-  'Off-world',
-];
-const TIER_COLORS = [
-  '#b7ae9c',
-  '#b56822',
-  '#cc933f',
-  '#4f9674',
-  '#1c7774',
-  '#1d5466',
-  '#142b24',
-];
+function pOval(x, y, rx, ry, c) {
+  for (let a = -ry; a <= ry; a++) {
+    const w = Math.round(rx * Math.sqrt(Math.max(0, 1 - (a / (ry + 0.2)) ** 2)));
+    pBox(x - w, y + a, 2 * w + 1, 1, c);
+  }
+}
 
-function lerpCol(a, b, t) {
-  const k = clamp(t);
+function pRing(cx, cy, r, c, skip = 1, phase = 0) {
+  const n = Math.max(8, Math.ceil(r * Math.PI * 2));
+  for (let i = 0; i < n; i += skip) {
+    const a = (i / n) * Math.PI * 2 + phase;
+    pDot(cx + Math.cos(a) * r, cy + Math.sin(a) * r, c);
+  }
+}
+
+function pLine(x0, y0, x1, y1, c, skip = 1) {
+  const steps = Math.max(1, Math.ceil(Math.max(Math.abs(x1 - x0), Math.abs(y1 - y0))));
+  for (let i = 0; i <= steps; i += skip) {
+    const u = i / steps;
+    pDot(x0 + (x1 - x0) * u, y0 + (y1 - y0) * u, c);
+  }
+}
+
+function pDiamond(x, y, r, c) {
+  for (let a = 0; a < r; a++) {
+    const w = 2 * (a + 1);
+    pBox(x - w, y - r + a, w * 2, 1, c);
+    pBox(x - w, y + r - 1 - a, w * 2, 1, c);
+  }
+}
+
+function pMix(a, b, f) {
+  const k = clamp(f);
   const p = parseInt(a.slice(1), 16);
   const q = parseInt(b.slice(1), 16);
-  const r = Math.round(((p >> 16) & 255) * (1 - k) + ((q >> 16) & 255) * k);
-  const g = Math.round(((p >> 8) & 255) * (1 - k) + ((q >> 8) & 255) * k);
-  const bl = Math.round((p & 255) * (1 - k) + (q & 255) * k);
   return (
     '#' +
-    r.toString(16).padStart(2, '0') +
-    g.toString(16).padStart(2, '0') +
-    bl.toString(16).padStart(2, '0')
+    [16, 8, 0]
+      .map((j) =>
+        Math.round(((p >> j) & 255) * (1 - k) + ((q >> j) & 255) * k)
+          .toString(16)
+          .padStart(2, '0'),
+      )
+      .join('')
   );
 }
 
-// Draw delicate diagonal cartographic hatching inside a circle (for unobservable Aevum wells).
-function drawHatchedCircle(ctx, x, y, r, color) {
-  ctx.save();
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, Math.PI * 2);
-  ctx.clip();
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 0.85;
-  for (let d = -r * 2; d <= r * 2; d += 3.5) {
-    ctx.beginPath();
-    ctx.moveTo(x + d - r, y - r);
-    ctx.lineTo(x + d + r, y + r);
-    ctx.stroke();
-  }
-  ctx.restore();
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, Math.PI * 2);
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 0.9;
-  ctx.stroke();
+function pRamp(seq, n = 64) {
+  return Array.from({ length: n + 1 }, (_, i) => {
+    const q = (i / n) * (seq.length - 1);
+    const j = Math.floor(q);
+    return pMix(seq[j], seq[Math.min(j + 1, seq.length - 1)], q - j);
+  });
 }
 
-// Concentric precision well glyph shared between Galaxy and Mini-GHZ overview.
-function drawWellGlyph(ctx, x, y, w, r, options = {}) {
-  const { focused, selected, relayFrom, obs, nowSec = 0, mini = false } = options;
-
-  // Unobservable (CMB fog or beyond particle horizon) in Aevum Record mode.
-  if (obs && !obs.observable) {
-    if (mini) {
-      ctx.beginPath();
-      ctx.arc(x, y, r * 0.7, 0, Math.PI * 2);
-      ctx.fillStyle = '#ddd6c6';
-      ctx.fill();
-    } else {
-      drawHatchedCircle(ctx, x, y, r * 0.95, '#b7ae9c');
-    }
-    return;
-  }
-
-  // Supernova shock ring on recent sterilization.
-  if (!mini && w.sterilizedAt >= 0 && options.tick - w.sterilizedAt <= 14) {
-    const age = (options.tick - w.sterilizedAt) / 14;
-    ctx.beginPath();
-    ctx.arc(x, y, r + 4 + age * 22, 0, Math.PI * 2);
-    ctx.strokeStyle = `rgba(178,63,53,${(1 - age) * 0.65})`;
-    ctx.lineWidth = 1.4;
-    ctx.stroke();
-  }
-
-  // In Aevum mode, non-live wells appear strictly as fossil traces or silent outlines.
-  if (obs && !obs.detectedLive) {
-    if (obs.fossilTrace) {
-      ctx.save();
-      ctx.translate(x, y);
-      ctx.rotate(Math.PI / 4);
-      const s = r * 0.85;
-      ctx.strokeStyle = PAL.ochre;
-      ctx.fillStyle = PAL.ochreSoft;
-      ctx.lineWidth = 1.2;
-      ctx.fillRect(-s, -s, s * 2, s * 2);
-      ctx.strokeRect(-s, -s, s * 2, s * 2);
-      ctx.restore();
-    } else {
-      ctx.beginPath();
-      ctx.arc(x, y, Math.max(2.5, r * 0.65), 0, Math.PI * 2);
-      ctx.strokeStyle = '#aba392';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([2, 2]);
-      ctx.stroke();
-      ctx.setLineDash([]);
-    }
-    return;
-  }
-
-  // Outer metallicity halo ring.
-  if (!mini && w.Z > 0.01) {
-    const haloR = r + 2.5 + w.Z * 5.5;
-    ctx.beginPath();
-    ctx.arc(x, y, haloR, 0, Math.PI * 2);
-    ctx.strokeStyle = w.hasRocky ? 'rgba(181,104,34,0.28)' : 'rgba(130,122,108,0.22)';
-    ctx.lineWidth = 1 + w.Z * 1.4;
-    ctx.stroke();
-  }
-
-  // Core disc: fill blends by freeEnergy and tier.
-  const coreColor = w.tier >= 2 ? TIER_COLORS[w.tier] : w.hasSolvent ? PAL.aqua : w.hasRocky ? PAL.ochreLt : '#c5bdb0';
-  ctx.beginPath();
-  ctx.arc(x, y, r, 0, Math.PI * 2);
-  ctx.fillStyle = coreColor;
-  ctx.fill();
-  ctx.lineWidth = 1;
-  ctx.strokeStyle = PAL.card;
-  ctx.stroke();
-
-  // Concentric segmented tier collar (0..6 arcs).
-  if (!mini && w.tier > 0) {
-    const ringR = r + 3.6;
-    const seg = (Math.PI * 2) / 6;
-    for (let k = 0; k < w.tier; k++) {
-      ctx.beginPath();
-      ctx.arc(x, y, ringR, -Math.PI / 2 + k * seg + 0.08, -Math.PI / 2 + (k + 1) * seg - 0.08);
-      ctx.strokeStyle = k >= 4 ? PAL.ink : k >= 2 ? PAL.teal : PAL.ochre;
-      ctx.lineWidth = 1.8;
-      ctx.stroke();
+function pSprite(x, y, rows, pal, flip = false) {
+  for (let j = 0; j < rows.length; j++) {
+    const row = rows[j];
+    for (let k = 0; k < row.length; k++) {
+      const col = pal[row[k]];
+      if (col) pDot(x + (flip ? row.length - 1 - k : k), y + j, col);
     }
   }
+}
 
-  // Loud/Grabby expansion pulse ring.
-  if (!mini && w.tier >= 6 && w.policy === 'loud') {
-    const phase = (nowSec * 0.55 + w.id * 0.17) % 1;
-    ctx.beginPath();
-    ctx.arc(x, y, r + 5 + phase * 11, 0, Math.PI * 2);
-    ctx.strokeStyle = `rgba(28,119,116,${(1 - phase) * 0.45})`;
-    ctx.lineWidth = 1;
-    ctx.stroke();
-  }
+function drawCover(ctx, src, dw, dh, pad = 0) {
+  const sw = src.width;
+  const sh = src.height;
+  const scale = Math.max((dw + pad * 2) / sw, (dh + pad * 2) / sh);
+  const rw = (dw + pad * 2) / scale;
+  const rh = (dh + pad * 2) / scale;
+  ctx.drawImage(src, (sw - rw) / 2, (sh - rh) / 2, rw, rh, -pad, -pad, dw + pad * 2, dh + pad * 2);
+}
 
-  // Orbiting population pips (up to 4).
-  if (!mini && w.pop >= 20) {
-    const pips = Math.min(4, Math.ceil(w.pop / 45));
-    for (let k = 0; k < pips; k++) {
-      const a = nowSec * 0.35 + (k * Math.PI * 2) / pips + w.id;
-      const pr = r + 7.5;
-      ctx.beginPath();
-      ctx.arc(x + Math.cos(a) * pr, y + Math.sin(a) * pr, 1.5, 0, Math.PI * 2);
-      ctx.fillStyle = PAL.teal;
-      ctx.fill();
-    }
-  }
+// Smooth value noise for coastlines, dust lanes, nebulae, and primordial plasma.
+const N_TAB = Float32Array.from({ length: 128 * 128 }, (_, i) => rand(i, 71, 3));
+function vNoise(x, y) {
+  const a = Math.floor(x);
+  const b = Math.floor(y);
+  let u = x - a;
+  let v = y - b;
+  u = u * u * (3 - 2 * u);
+  v = v * v * (3 - 2 * v);
+  const f = (ix, iy) => N_TAB[(ix & 127) + ((iy & 127) << 7)];
+  return (1 - v) * ((1 - u) * f(a, b) + u * f(a + 1, b)) + v * ((1 - u) * f(a, b + 1) + u * f(a + 1, b + 1));
+}
+function fbm(x, y) {
+  return vNoise(x, y) * 0.52 + vNoise(x * 2 + 11, y * 2 + 7) * 0.28 + vNoise(x * 4 + 3, y * 4 + 19) * 0.2;
+}
 
-  // Focal well drafting crosshair bracket.
-  if (focused || selected || relayFrom) {
-    const br = r + (mini ? 3 : 10);
-    ctx.strokeStyle = relayFrom ? PAL.ochre : selected ? PAL.teal : PAL.ink;
-    ctx.lineWidth = mini ? 1.4 : 1.5;
-    if (!mini) {
-      for (let q = 0; q < 4; q++) {
-        const a0 = q * (Math.PI / 2) + 0.35;
-        ctx.beginPath();
-        ctx.arc(x, y, br, a0, a0 + Math.PI / 2 - 0.7);
-        ctx.stroke();
+// ---------- Offscreen Pixel Buffers for Skies & Waters ----------
+const SKY_W = 540;
+const SKY_H = 324;
+const skyCanvas = document.createElement('canvas');
+skyCanvas.width = SKY_W;
+skyCanvas.height = SKY_H;
+const plasmaCanvas = document.createElement('canvas');
+plasmaCanvas.width = SKY_W;
+plasmaCanvas.height = SKY_H;
+
+function buildSkyTextures() {
+  // Deep midnight-indigo cosmos with a sweeping 2-arm logarithmic spiral galaxy,
+  // warm barred core, dusty rose-ochre lanes, and cool teal-cyan star-forming spurs.
+  const spacePal = pRamp(['#060d18', '#0a1829', '#11253a', '#1a3850', '#2b4f63', '#615060', '#a9675c', '#df9866', '#f7d89c'], 64);
+  const coolPal = pRamp(['#132a40', '#1d4c66', '#337d8c', '#69c2be', '#b8f0ea'], 32);
+  const sCtx = skyCanvas.getContext('2d');
+  const img = sCtx.createImageData(SKY_W, SKY_H);
+  for (let y = 0; y < SKY_H; y++) {
+    for (let x = 0; x < SKY_W; x++) {
+      const dx = (x - SKY_W / 2) / 145;
+      const dy = (y - SKY_H / 2) / 122;
+      const r = Math.hypot(dx, dy);
+      const ang = Math.atan2(dy, dx);
+      const warp = fbm(dx * 2.1 + 4, dy * 2.1 - 3);
+      const logR = Math.log(r + 0.12);
+      // Graceful 2-arm log spiral + delicate secondary spur modulation
+      const major = Math.pow(0.5 + 0.5 * Math.cos(2 * (ang - 2.35 * logR + warp * 0.55)), 1.9);
+      const spur = Math.pow(0.5 + 0.5 * Math.cos(4 * (ang - 2.65 * logR - warp * 0.38)), 2.8);
+      const bar = Math.exp(-((dx * 0.9 + dy * 0.42) ** 2) * 3.8 - ((dy * 0.9 - dx * 0.42) ** 2) * 18);
+      const disc = Math.exp(-r * r * 0.72);
+      const halo = Math.exp(-r * r * 0.25);
+      const dust = fbm(dx * 4.5 + 8, dy * 4.5 + 2);
+      const bayer = (BAYER4[(x & 3) + ((y & 3) << 2)] / 16 - 0.5) * 0.068;
+
+      const warmV = clamp(
+        0.04 +
+        halo * 0.11 +
+        disc * (0.14 + major * 0.28 + spur * 0.09) +
+        bar * 0.34 +
+        Math.exp(-r * r * 8.5) * 0.48 -
+        dust * disc * 0.16 +
+        bayer,
+      );
+      let col = parseInt(spacePal[Math.round(warmV * 64)].slice(1), 16);
+      // Blend cool cyan-teal glow smoothly all the way to zero along outer spiral arms.
+      const cyanMix = clamp((major * 0.6 + spur * 0.4) * Math.exp(-((r - 0.65) ** 2) * 1.9) * (0.45 + dust * 0.72) * 0.56);
+      if (cyanMix > 0.005) {
+        const cc = parseInt(coolPal[Math.round(clamp(major * 0.7 + dust * 0.35) * 32)].slice(1), 16);
+        const cr = Math.round(((col >> 16) & 255) * (1 - cyanMix) + ((cc >> 16) & 255) * cyanMix);
+        const cg = Math.round(((col >> 8) & 255) * (1 - cyanMix) + ((cc >> 8) & 255) * cyanMix);
+        const cb = Math.round((col & 255) * (1 - cyanMix) + (cc & 255) * cyanMix);
+        col = (cr << 16) | (cg << 8) | cb;
       }
-    } else {
-      ctx.beginPath();
-      ctx.arc(x, y, br, 0, Math.PI * 2);
-      ctx.stroke();
+      const idx = (y * SKY_W + x) * 4;
+      img.data[idx] = col >> 16;
+      img.data[idx + 1] = (col >> 8) & 255;
+      img.data[idx + 2] = col & 255;
+      img.data[idx + 3] = 255;
+    }
+  }
+  sCtx.putImageData(img, 0, 0);
+  // Crisp distant stars clustered lightly along the spiral arms.
+  for (let i = 0; i < 820; i++) {
+    const sx = Math.floor(rand(i, 19) * SKY_W);
+    const sy = Math.floor(rand(i, 41) * SKY_H);
+    sCtx.fillStyle = i % 13 === 0 ? '#ffe5aa' : i % 6 === 0 ? '#b7ecff' : i % 3 === 0 ? '#ffd4c288' : '#8db0cc77';
+    sCtx.fillRect(sx, sy, 1, 1);
+  }
+  // Tiny luminous spiral knots.
+  for (let i = 0; i < 90; i++) {
+    const arm = i % 2 ? Math.PI : 0;
+    const t = 0.25 + rand(i, 7) * 1.15;
+    const a = arm + 2.35 * Math.log(t + 0.12) + (rand(i, 13) - 0.5) * 0.45;
+    const px = Math.round(SKY_W / 2 + Math.cos(a) * t * 145);
+    const py = Math.round(SKY_H / 2 + Math.sin(a) * t * 122);
+    if (px < 0 || py < 0 || px >= SKY_W || py >= SKY_H) continue;
+    sCtx.fillStyle = i % 4 === 0 ? '#ffcf8caa' : '#96f0e588';
+    sCtx.fillRect(px, py, 1, 1);
+    if (i % 7 === 0) sCtx.fillRect(px + 1, py, 1, 1);
+  }
+
+  // Luminous sunlit amber-peach Bayer-dithered primordial plasma (t = 0).
+  const hotPal = pRamp(['#2b172d', '#6b2a41', '#ae473e', '#e27b43', '#f6b15c', '#ffe299', '#fff8de'], 64);
+  const pCtx = plasmaCanvas.getContext('2d');
+  const pImg = pCtx.createImageData(SKY_W, SKY_H);
+  for (let y = 0; y < SKY_H; y++) {
+    for (let x = 0; x < SKY_W; x++) {
+      const dx = (x - SKY_W / 2) / 160;
+      const dy = (y - SKY_H / 2) / 130;
+      const r = Math.hypot(dx, dy);
+      const n1 = fbm(dx * 2.1 + 3, dy * 1.9 + 11);
+      const n2 = fbm(dx * 3.8 + n1 * 2.2, dy * 3.4 - n1 * 1.8);
+      const glow = clamp(1.16 - r * 0.68);
+      const bayer = (BAYER4[(x & 3) + ((y & 3) << 2)] / 16 - 0.5) * 0.07;
+      const v = clamp(glow * 0.52 + n2 * 0.42 + Math.exp(-r * r * 5.2) * 0.34 + bayer);
+      const col = parseInt(hotPal[Math.round(v * 64)].slice(1), 16);
+      const idx = (y * SKY_W + x) * 4;
+      pImg.data[idx] = col >> 16;
+      pImg.data[idx + 1] = (col >> 8) & 255;
+      pImg.data[idx + 2] = col & 255;
+      pImg.data[idx + 3] = 255;
+    }
+  }
+  pCtx.putImageData(pImg, 0, 0);
+}
+buildSkyTextures();
+
+// ---------- Hand-Crafted Kestrel-Sound-Grade Pixel Sprites ----------
+const PIKA_ROWS = [
+  '    ###  ##     ',
+  '   #hoh##ho#    ',
+  '   #hrrhhro#    ',
+  '   #whhhhhhh#   ',
+  '  #whhhhhhhho#  ',
+  ' #whhhhhhhhhho# ',
+  ' #hh#hhhh#hhho# ',
+  ' #hh#hwwh#hhho# ',
+  ' #ppww##wwppho##',
+  ' #owwwwwwwhhoo#w',
+  '  #owwwwwwooos##',
+  '   ##ssoosss##  ',
+  '    ##   ##     ',
+];
+const RAIDER_ROWS = [
+  '  #   ##  ##  # ',
+  ' #r# #hh##hh##r#',
+  '  ###hrrhhrrh## ',
+  '   #hh#hhhh#h#  ',
+  '  #hhh#eeee#hh# ',
+  ' #hohhhhhhhhhoh#',
+  ' #ooh#w####w#oo#',
+  '  #oowwwwwwwwo# ',
+  '   ##ss####ss## ',
+  '    ##      ##  ',
+];
+
+function drawPika(x, y, coat, coop, flip, hop, blink) {
+  x = Math.round(x);
+  y = Math.round(y);
+  pOval(x, y, 6, 1, '#243e3c66');
+  if (coop) {
+    const pal = {
+      '#': '#47332b',
+      h: pMix('#b96634', '#fff3d2', coat),
+      r: '#e19176',
+      o: pMix('#8b492b', '#ddba8c', coat),
+      s: pMix('#6b4335', '#ad8461', coat),
+      w: '#fff4d5',
+      p: '#f09b77',
+    };
+    pSprite(x - 8, y - 12 - hop, PIKA_ROWS, pal, flip);
+    if (blink) pBox(x + (flip ? -2 : -4), y - 6 - hop, 5, 1, pal.h);
+  } else {
+    const pal = {
+      '#': '#2b1318',
+      h: '#7a2c2f',
+      r: '#c94c42',
+      e: '#ffe184',
+      o: '#521e25',
+      s: '#3b151c',
+      w: '#f0b89e',
+    };
+    pSprite(x - 8, y - 9 - hop, RAIDER_ROWS, pal, flip);
+  }
+}
+
+function drawFir(x, y, s, snow = 0, hue = 0) {
+  x = Math.round(x);
+  y = Math.round(y);
+  const p = hue > 0.5
+    ? ['#163e39', '#235746', '#387657', '#689445', '#b4c952']
+    : ['#153e40', '#1e5751', '#257266', '#4a9770', '#92bb64'];
+  pOval(x + 2, y, 6, 2, '#193b3455');
+  pBox(x - 1, y - 9, 3, 10, '#503733');
+  pBox(x - 1, y - 6, 1, 6, '#ad6641');
+  const h = 13 + s * 3;
+  for (let j = 0; j < 4; j++) {
+    const r = Math.floor(5 + s * 0.64 - j * 0.9);
+    const b = y - 3 - Math.floor((j * (h - 3)) / 4);
+    const t = j === 3 ? y - h - 3 : b - r - 2;
+    for (let k = b; k >= t; k--) {
+      const w = Math.round(r * ((k - t) / Math.max(1, b - t)) ** 1.38);
+      const v = rand(x, k, j);
+      if (k === b) {
+        pBox(x - w + 1, k, Math.max(1, 2 * w - 1), 1, p[0]);
+        continue;
+      }
+      pBox(x - w - 1, k, w * 2 + 2, 1, p[0]);
+      pBox(x - w, k, w * 2 + 1, 1, p[1]);
+      pBox(x - w, k, w + 1, 1, p[2]);
+      if (w > 0) {
+        pBox(x - w, k, Math.ceil(w * 0.62), 1, p[3]);
+        if (v < 0.64) pDot(x + 1, k, p[2]);
+      }
+      if (k > t + 1 && v > 0.57) pDot(x - w - 1, k, p[3]);
+      if (k === t || v < 0.23) pDot(x - w, k, p[4]);
+      if (snow > 0.35 && k < b - 1) {
+        pBox(x - w - 1, k, w + 2, 1, '#fffbe4');
+        pBox(x + 1, k, w, 1, '#bedbd8');
+      }
     }
   }
 }
 
-// ---------- VIEW 1: GALAXY ANNULUS ----------
-function renderGalaxy(ctx, W, H, state, record, cam, ui, nowSec) {
-  ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = PAL.paper;
-  ctx.fillRect(0, 0, W, H);
-
-  const cx = W / 2 + cam.panX;
-  const isCompact = Math.min(W, H) < 420;
-  const cy = H / 2 + cam.panY - (isCompact ? 12 : 0);
-  const Rmax = Math.min(W, H) * (isCompact ? 0.34 : 0.41) * cam.zoom;
-  const toScreen = (x, y) => [cx + (x / 16.5) * Rmax, cy + (y / 16.5) * Rmax];
-
-  // Subtle architectural drafting paper grid.
-  ctx.strokeStyle = 'rgba(180,170,152,0.22)';
-  ctx.lineWidth = 0.75;
-  const step = 48;
-  for (let gx = (cx % step); gx < W; gx += step) {
-    ctx.beginPath(); ctx.moveTo(gx, 0); ctx.lineTo(gx, H); ctx.stroke();
+function drawShrub(x, y, s, hue = 0, autumn = 0) {
+  x = Math.round(x);
+  y = Math.round(y);
+  const p = autumn > 0.55
+    ? ['#704637', '#aa6433', '#de8132', '#f5aa37', '#ffda60']
+    : hue > 0.45
+      ? ['#385234', '#547530', '#84a237', '#b6c940', '#e4e968']
+      : ['#21513d', '#35774b', '#60a04e', '#8cc858', '#cae569'];
+  const r = 4 + s;
+  pOval(x + 2, y, r, 2, '#29422650');
+  pBox(x - 1, y - 7, 3, 8, '#573e2d');
+  pBox(x - 1, y - 5, 1, 5, '#b16e41');
+  for (const [dx, dy, h] of [[2, 0, 0], [-3, -1, 1], [0, -4, 2]]) {
+    const a = x + dx;
+    const b = y - 5 - s + dy;
+    pOval(a, b, r, r, p[0]);
+    pOval(a, b - 1, r - 1, r - 1, p[1]);
+    pOval(a - 1, b - 2, r - 2, r - 2, p[2]);
+    pOval(a - 2, b - 3, Math.max(1, r - 3), Math.max(1, r - 3), p[3]);
+    for (let j = 0; j < 7; j++) {
+      const u = Math.floor(rand(x, y, h, j) * (2 * r - 1)) - r + 1;
+      const v = Math.floor(rand(y, x, h, j) * r) - r + 1;
+      if (u * u + v * v <= r * r) pBox(a + u, b + v, 2, 1, p[clamp(3 + Math.sign(-u) - (j % 2), 0, 4)]);
+    }
   }
-  for (let gy = (cy % step); gy < H; gy += step) {
-    ctx.beginPath(); ctx.moveTo(0, gy); ctx.lineTo(W, gy); ctx.stroke();
+}
+
+function drawRock(x, y, size = 2, icy = false) {
+  pOval(x + 1, y, size + 1, 1, '#28393560');
+  pOval(x, y - 1, size, Math.max(1, size - 1), icy ? '#51758a' : '#475653');
+  pOval(x - 1, y - 2, Math.max(1, size - 1), Math.max(0, size - 2), icy ? '#9cc2d4' : '#8b9584');
+  pBox(x - size + 1, y - size, size, 1, icy ? '#eef9ff' : '#efe2bf');
+}
+
+function drawHerbs(x, y, r) {
+  const c = r > 0.55 ? '#ea7343' : r > 0.22 ? '#ffd243' : '#fff7df';
+  pBox(x, y - 3, 1, 4, '#4a7e36');
+  pBox(x - 2, y - 2, 2, 1, '#6c9227');
+  pDot(x + 1, y - 1, '#397039');
+  pBox(x - 1, y - 4, 3, 2, c);
+  pDot(x, y - 4, '#fff6a2');
+}
+
+function drawCottage(x, y, tall, lit, smokeT) {
+  const w = 5;
+  const h = 5 + tall;
+  pOval(x, y + 1, 6, 2, '#1f2e2855');
+  pBox(x - w, y - h, w + 1, h, '#ffe2a6');
+  pBox(x + 1, y - h, w, h, '#bc7d50');
+  pBox(x - 2, y - 4, 3, 4, '#543c31');
+  if (lit) {
+    pBox(x + 2, y - h + 2, 2, 2, '#ffe88a');
+    pBox(x - 4, y - h + 2, 2, 2, '#ffe88a');
+  }
+  for (let i = 0; i <= w; i++) {
+    pBox(x - w - 1 + i, y - h - i, w + 1 - i, 1, i % 2 ? '#df663e' : '#f5914e');
+    pBox(x, y - h - i, w + 2 - i, 1, i === 0 ? '#6e342d' : '#a84434');
+  }
+  if (lit) {
+    for (let k = 0; k < 3; k++) {
+      const a = (smokeT * 2.1 + k * 2.1) % 7;
+      pDot(x + 1 + Math.sin(smokeT + k) * 1.4, y - h - w - a, '#fff9df99');
+    }
+  }
+}
+
+function drawSpire(x, y, t) {
+  pOval(x, y + 1, 6, 2, '#182b2e66');
+  pBox(x - 4, y - 5, 8, 5, '#dfd9c3');
+  pBox(x + 1, y - 5, 4, 5, '#918d7e');
+  pBox(x - 2, y - 13, 5, 8, '#f6edd1');
+  pBox(x, y - 13, 3, 8, '#c5b492');
+  pBox(x - 1, y - 19, 3, 6, '#ffd272');
+  const pulse = 0.5 + 0.5 * Math.sin(t * 4);
+  if (pulse > 0.25) pOval(x, y - 20, pulse > 0.7 ? 2 : 1, 1, '#fff8cf');
+  if (pulse > 0.65) pRing(x, y - 20, 5 + ((t * 6) % 6), '#ffda8899', 2);
+}
+
+function drawBird(x, y, t) {
+  const flap = Math.round(Math.sin(t) * 1.3);
+  pBox(x, y, 2, 1, '#304c50');
+  pBox(x - 2, y - 1, 2, 1, '#405455');
+  pBox(x + 2, y - 1, 2, 1, '#405455');
+  pDot(x - 3, y - 1 + flap, '#405455');
+  pDot(x + 4, y - 1 + flap, '#405455');
+}
+
+function drawSparkle(x, y, r, c) {
+  pBox(x - r, y, r * 2 + 1, 1, c);
+  pBox(x, y - r, 1, r * 2 + 1, c);
+  pDot(x, y, '#fffbe6');
+}
+
+// Compute crisp integer-proportional pixel dimensions with NO aspect distortion.
+function fitBuffer(canvas, pxTarget) {
+  const vw = canvas.clientWidth || innerWidth;
+  const vh = canvas.clientHeight || innerHeight;
+  const targetW = Math.max(180, Math.round(vw / pxTarget));
+  const targetH = Math.max(180, Math.round(vh / pxTarget));
+  if (canvas.width !== targetW || canvas.height !== targetH) {
+    canvas.width = targetW;
+    canvas.height = targetH;
+  }
+  return { vw, vh, targetW, targetH };
+}
+
+// ---------- VIEW 1: FULL-BLEED PIXEL COSMOS & SPIRAL GALAXY ----------
+function renderPixelGalaxy(canvas, state, record, cam, ui, nowSec) {
+  const vw0 = canvas.clientWidth || innerWidth;
+  const { vw, vh, targetW, targetH } = fitBuffer(canvas, vw0 < 720 ? 1.85 : 2.5);
+  const ctx = canvas.getContext('2d');
+  pxCtx = ctx;
+  ctx.imageSmoothingEnabled = false;
+
+  drawCover(ctx, skyCanvas, targetW, targetH, 0);
+
+  // Luminous cooling crossfade from sunlit amber primordial plasma (t = 0).
+  const cmbAlpha = clamp((state.cosmos.Tcmb - 1600) / 5200);
+  if (cmbAlpha > 0.01) {
+    ctx.save();
+    ctx.globalAlpha = cmbAlpha;
+    const drift = Math.sin(nowSec * 0.2) * 6;
+    ctx.translate(drift, Math.cos(nowSec * 0.16) * 4);
+    drawCover(ctx, plasmaCanvas, targetW, targetH, 12);
+    ctx.restore();
   }
 
-  // Pre-recombination cooling plate (elegant radiant harmonic rings, zero gaudy fire).
-  const cmbBlend = clamp((state.cosmos.Tcmb - 2200) / 4500);
-  if (cmbBlend > 0.02) {
-    const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, Rmax * 1.15);
-    grad.addColorStop(0, `rgba(214,132,54,${0.36 * cmbBlend})`);
-    grad.addColorStop(0.45, `rgba(181,104,34,${0.18 * cmbBlend})`);
-    grad.addColorStop(1, 'rgba(243,239,230,0)');
-    ctx.fillStyle = grad;
-    ctx.beginPath();
-    ctx.arc(cx, cy, Rmax * 1.15, 0, Math.PI * 2);
-    ctx.fill();
+  const cx = Math.round(targetW / 2 + cam.panX * 0.4);
+  const cy = Math.round(targetH / 2 + cam.panY * 0.4);
+  const Rmax = Math.min(targetW, targetH) * 0.42 * cam.zoom;
+  const toPx = (x, y) => [cx + (x / 16.5) * Rmax, cy + (y / 16.5) * Rmax];
 
-    for (let k = 1; k <= 8; k++) {
-      const rr = (k / 8) * Rmax * (0.94 + 0.04 * Math.sin(nowSec * 0.7 + k));
-      ctx.beginPath();
-      ctx.arc(cx, cy, rr, 0, Math.PI * 2);
-      ctx.strokeStyle = `rgba(181,104,34,${0.18 * cmbBlend * (1 - k / 10)})`;
-      ctx.lineWidth = 1;
-      ctx.stroke();
+  // Twinkling ambient background stars (faded during opaque plasma).
+  if (cmbAlpha < 0.72) {
+    for (let i = 0; i < 46; i++) {
+      const bx = Math.floor(rand(i, 91) * targetW);
+      const by = Math.floor(rand(i, 103) * targetH);
+      const tw = Math.sin(nowSec * 2.1 + i * 1.7);
+      if (tw > 0.62) drawSparkle(bx, by, tw > 0.9 ? 2 : 1, i % 3 ? '#cbeeff88' : '#ffe4a188');
     }
   }
 
-  // Inner GHZ supernova hazard wash (r < 5.5 kpc).
-  const snR = (5.5 / 16.5) * Rmax;
-  const snGrad = ctx.createRadialGradient(cx, cy, 2, cx, cy, snR);
-  snGrad.addColorStop(0, `rgba(178,63,53,${0.16 * clamp(state.params.snHazard, 0.3, 1.8)})`);
-  snGrad.addColorStop(1, 'rgba(178,63,53,0)');
-  ctx.fillStyle = snGrad;
-  ctx.beginPath();
-  ctx.arc(cx, cy, snR, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Subtle green-teal GHZ band (6..11 kpc).
-  ctx.beginPath();
-  ctx.arc(cx, cy, (11 / 16.5) * Rmax, 0, Math.PI * 2);
-  ctx.arc(cx, cy, (6 / 16.5) * Rmax, 0, Math.PI * 2, true);
-  ctx.fillStyle = 'rgba(28,119,116,0.055)';
-  ctx.fill();
-
-  // Ruled astronomical compass rings (4, 8, 12, 16 kpc) with paper-backed non-overlapping labels.
-  ctx.font = '10px "Cascadia Mono", Consolas, monospace';
-  ctx.textAlign = 'center';
-  for (const rKpc of [4, 8, 12, 16]) {
-    const rr = (rKpc / 16.5) * Rmax;
-    ctx.beginPath();
-    ctx.arc(cx, cy, rr, 0, Math.PI * 2);
-    ctx.strokeStyle = rKpc === 8 || rKpc === 12 ? 'rgba(28,119,116,0.28)' : 'rgba(140,132,118,0.28)';
-    ctx.lineWidth = rKpc === 16 ? 1.1 : 0.8;
-    if (rKpc === 12) ctx.setLineDash([4, 4]);
-    ctx.stroke();
-    ctx.setLineDash([]);
-    if (!isCompact || rKpc === 8 || rKpc === 16) {
-      const lx = cx;
-      const ly = cy + rr;
-      const lbl = rKpc + ' kpc';
-      const lw = ctx.measureText(lbl).width + 6;
-      ctx.fillStyle = PAL.paper;
-      ctx.fillRect(lx - lw / 2, ly - 6, lw, 12);
-      ctx.fillStyle = PAL.muted;
-      ctx.fillText(lbl, lx, ly + 3.5);
-    }
+  // Soft galactic bulge glow — ONLY fades in after primordial plasma clears!
+  const coreFade = clamp(1 - cmbAlpha * 1.6);
+  if (coreFade > 0.04) {
+    const coreR = Math.max(7, Math.round(Rmax * 0.12));
+    ctx.save();
+    ctx.globalAlpha = coreFade;
+    pOval(cx, cy, coreR + 6, Math.round((coreR + 6) * 0.75), '#d46a4a24');
+    pOval(cx, cy, coreR, Math.round(coreR * 0.75), '#f5a85b35');
+    pOval(cx, cy, Math.max(3, Math.round(coreR * 0.4)), Math.max(2, Math.round(coreR * 0.34)), '#ffda88aa');
+    pOval(cx, cy, 2, 2, '#fff9df');
+    ctx.restore();
   }
-  ctx.textAlign = 'left';
 
-  // Causal observational horizon ring in Aevum Record mode.
+  // Subtle astrolabe ticks marking the habitable GHZ annulus.
+  if (cmbAlpha < 0.5) {
+    pRing(cx, cy, (6.0 / 16.5) * Rmax, '#7ee3cb24', 4, nowSec * 0.015);
+    pRing(cx, cy, (11.2 / 16.5) * Rmax, '#7ee3cb24', 5, -nowSec * 0.012);
+  }
+
+  // Active light-cone horizon ring in Observer (Aevum) lens mode.
   const isAevum = ui.lens === 'aevum' && record;
   if (isAevum && !record.opaqueCmb) {
     const obs = state.wells[record.observerWellId];
-    const [ox, oy] = toScreen(obs.x, obs.y);
-    const hr = (record.horizonKpc / 16.5) * Rmax;
-    ctx.beginPath();
-    ctx.arc(ox, oy, hr, 0, Math.PI * 2);
-    ctx.strokeStyle = 'rgba(181,104,34,0.6)';
-    ctx.lineWidth = 1.3;
-    ctx.setLineDash([6, 4]);
-    ctx.stroke();
-    ctx.setLineDash([]);
+    const [ox, oy] = toPx(obs.x, obs.y);
+    pRing(ox, oy, (record.horizonKpc / 16.5) * Rmax, '#ffcf7288', 3, nowSec * 0.06);
   }
 
-  // Galactic center marker.
-  ctx.beginPath();
-  ctx.arc(cx, cy, 3.2, 0, Math.PI * 2);
-  ctx.fillStyle = PAL.danger;
-  ctx.fill();
-  ctx.beginPath();
-  ctx.arc(cx, cy, 8, 0, Math.PI * 2);
-  ctx.strokeStyle = 'rgba(178,63,53,0.35)';
-  ctx.lineWidth = 1;
-  ctx.stroke();
-
-  // Sparse edges (shown brighter when connected wells have life or off-world links).
+  // Subtle glowing connection filaments between active worlds.
   for (const e of state.edges) {
     const a = state.wells[e.from];
     const b = state.wells[e.to];
-    if (isAevum && (!record.visibleWells[e.from].observable || !record.visibleWells[e.to].observable)) continue;
-    const [ax, ay] = toScreen(a.x, a.y);
-    const [bx, by] = toScreen(b.x, b.y);
-    const bothOwned = a.owner !== null && b.owner !== null;
-    ctx.beginPath();
-    ctx.moveTo(ax, ay);
-    ctx.lineTo(bx, by);
-    if (!e.open) {
-      ctx.strokeStyle = 'rgba(178,63,53,0.22)';
-      ctx.setLineDash([2, 4]);
-      ctx.lineWidth = 0.8;
-    } else if (bothOwned && (!isAevum || (record.visibleWells[e.from].detectedLive && record.visibleWells[e.to].detectedLive))) {
-      ctx.strokeStyle = 'rgba(28,119,116,0.42)';
-      ctx.lineWidth = 1.3;
-    } else {
-      ctx.strokeStyle = 'rgba(155,145,128,0.22)';
-      ctx.lineWidth = 0.7;
+    if (a.owner === null || b.owner === null) continue;
+    if (isAevum && (!record.visibleWells[e.from].detectedLive || !record.visibleWells[e.to].detectedLive)) continue;
+    const [ax, ay] = toPx(a.x, a.y);
+    const [bx, by] = toPx(b.x, b.y);
+    pLine(ax, ay, bx, by, e.open ? '#7ee3cb44' : '#f06e5c30', 2);
+  }
+
+  // Glowing curved comet trails for delayed interstellar flights.
+  if (!isAevum) {
+    for (const f of state.inFlight) {
+      const a = state.wells[f.from];
+      const b = state.wells[f.to];
+      if (!a || !b) continue;
+      const [ax, ay] = toPx(a.x, a.y);
+      const [bx, by] = toPx(b.x, b.y);
+      const mx = (ax + bx) / 2 - (by - ay) * 0.2;
+      const my = (ay + by) / 2 + (bx - ax) * 0.2;
+      const u = clamp((state.tick - f.departT) / Math.max(1, f.arriveT - f.departT));
+      for (let s = 0; s < 14; s++) {
+        const q = clamp(u - s * 0.04);
+        const px = (1 - q) * (1 - q) * ax + 2 * (1 - q) * q * mx + q * q * bx;
+        const py = (1 - q) * (1 - q) * ay + 2 * (1 - q) * q * my + q * q * by;
+        pDot(px, py, s === 0 ? '#fffbe2' : f.manual ? '#ffcf72bb' : '#7ee3cb77');
+      }
     }
-    ctx.stroke();
-    ctx.setLineDash([]);
   }
 
-  // Light-cone delayed in-flight payloads as curved Bézier arcs.
-  for (const f of state.inFlight) {
-    if (isAevum) continue;
-    const a = state.wells[f.from];
-    const b = state.wells[f.to];
-    if (!a || !b) continue;
-    const [ax, ay] = toScreen(a.x, a.y);
-    const [bx, by] = toScreen(b.x, b.y);
-    const mx = (ax + bx) / 2 - (by - ay) * 0.16;
-    const my = (ay + by) / 2 + (bx - ax) * 0.16;
-    ctx.beginPath();
-    ctx.moveTo(ax, ay);
-    ctx.quadraticCurveTo(mx, my, bx, by);
-    ctx.strokeStyle = f.manual ? PAL.ochre : 'rgba(20,43,36,0.38)';
-    ctx.lineWidth = f.manual ? 1.8 : 1.1;
-    ctx.setLineDash([3, 3]);
-    ctx.stroke();
-    ctx.setLineDash([]);
-
-    const u = clamp((state.tick - f.departT) / Math.max(1, f.arriveT - f.departT));
-    const px = (1 - u) * (1 - u) * ax + 2 * (1 - u) * u * mx + u * u * bx;
-    const py = (1 - u) * (1 - u) * ay + 2 * (1 - u) * u * my + u * u * by;
-    ctx.beginPath();
-    ctx.arc(px, py, f.manual ? 3.5 : 2.5, 0, Math.PI * 2);
-    ctx.fillStyle = f.manual ? PAL.ochre : PAL.ink;
-    ctx.fill();
-  }
-
-  // Wells + hit map.
+  // Draw all 64 crisp pixel-art star systems.
   const hits = [];
   for (const w of state.wells) {
-    const [sx, sy] = toScreen(w.x, w.y);
-    const scale = isCompact ? 0.58 : 1;
-    const r = (4.0 + w.baseFlux * 2.9 + (w.tier >= 5 ? 1.6 : 0)) * scale * Math.max(0.75, Math.min(1.3, cam.zoom));
-    drawWellGlyph(ctx, sx, sy, w, r, {
-      focused: w.id === state.focal.wellId,
-      selected: ui.selectedWell === w.id,
-      relayFrom: ui.relayFrom === w.id,
-      obs: isAevum ? record.visibleWells[w.id] : null,
-      tick: state.tick,
-      nowSec,
-      mini: isCompact && r < 4.5,
-    });
-    hits.push({ kind: 'well', id: w.id, x: sx, y: sy, r: r + 8 });
-  }
+    const [sx, sy] = toPx(w.x, w.y);
+    const obs = isAevum ? record.visibleWells[w.id] : null;
+    if (cmbAlpha > 0.72) continue;
+    hits.push({ kind: 'well', id: w.id, x: (sx / targetW) * vw, y: (sy / targetH) * vh, r: 16 });
 
-  // Relay preview line if user is routing click-to-click.
-  if (ui.relayFrom !== null && ui.pointer) {
-    const src = state.wells[ui.relayFrom];
-    if (src) {
-      const [ax, ay] = toScreen(src.x, src.y);
-      ctx.beginPath();
-      ctx.moveTo(ax, ay);
-      ctx.lineTo(ui.pointer.x, ui.pointer.y);
-      ctx.strokeStyle = PAL.ochre;
-      ctx.lineWidth = 1.6;
-      ctx.setLineDash([4, 3]);
-      ctx.stroke();
-      ctx.setLineDash([]);
+    if (!isAevum && w.sterilizedAt >= 0 && state.tick - w.sterilizedAt <= 14) {
+      const age = (state.tick - w.sterilizedAt) / 14;
+      pRing(sx, sy, 4 + age * 16, age < 0.5 ? '#ff9d69' : '#f06e5c88', 2);
+    }
+
+    if (obs && !obs.observable) {
+      if (Math.sin(nowSec + w.id) > -0.15) pDot(sx, sy, '#3c536688');
+      continue;
+    }
+    if (obs && !obs.detectedLive) {
+      if (obs.fossilTrace) {
+        pDiamond(sx, sy, 2, '#ffcf72aa');
+        pDot(sx, sy, '#fff5cf');
+      } else {
+        pDot(sx, sy, '#6e8ea077');
+      }
+      continue;
+    }
+
+    if (w.tier >= 5) {
+      const pr = w.tier >= 6 ? 4 : 3;
+      pOval(sx, sy, pr + 2, pr + 2, w.tier >= 6 ? '#ffcf7230' : '#7ee3cb26');
+      pOval(sx, sy, pr, pr, w.tier >= 6 ? '#1f646b' : '#256b64');
+      pOval(sx - 1, sy - 1, pr - 1, pr - 1, '#58c9b5');
+      pDot(sx + 1, sy, '#ffe58f');
+      pDot(sx - 1, sy + 1, '#ffe58f');
+      if (w.tier >= 6) drawSparkle(sx, sy, Math.sin(nowSec * 3 + w.id) > 0.2 ? 5 : 4, '#ffcf725a');
+    } else if (w.tier >= 2) {
+      pOval(sx, sy, 4, 4, '#7ee3cb26');
+      pOval(sx, sy, 3, 3, '#1f6d6c');
+      pOval(sx - 1, sy - 1, 2, 2, '#78d4a4');
+      pDot(sx - 1, sy - 1, '#e8ffd8');
+    } else if (w.rafClosed) {
+      pOval(sx, sy, 3, 3, '#3c9e9544');
+      pOval(sx, sy, 2, 2, '#2d8d88');
+      pDot(sx, sy, '#a6fff0');
+    } else if (w.hasSolvent) {
+      pOval(sx, sy, 2, 2, '#2d8ca3');
+      pDot(sx - 1, sy - 1, '#a9f2ff');
+    } else if (w.hasRocky) {
+      pOval(sx, sy, 2, 2, w.rKpc < 6 ? '#b85b3f' : '#c28c57');
+      pDot(sx - 1, sy - 1, '#f0cb8d');
+    } else if (w.Z > 0.01) {
+      pDot(sx, sy, '#ffe2a6cc');
+      if (Math.sin(nowSec * 2 + w.id) > 0.6) pDot(sx + 1, sy, '#fff6dc77');
+    } else {
+      // Quiet proto-star glints so all 64 wells populate the disc gracefully.
+      pDot(sx, sy, '#a4c4d888');
+    }
+
+    if (w.id === state.focal.wellId || w.id === ui.hoveredWell || w.id === ui.relayFrom) {
+      const b = w.tier >= 5 ? 7 : 6;
+      const col = w.id === ui.relayFrom ? '#ffcf72' : '#fff5cf';
+      pBox(sx - b, sy - b, 2, 1, col); pBox(sx - b, sy - b, 1, 2, col);
+      pBox(sx + b - 1, sy - b, 2, 1, col); pBox(sx + b, sy - b, 1, 2, col);
+      pBox(sx - b, sy + b, 2, 1, col); pBox(sx - b, sy + b - 1, 1, 2, col);
+      pBox(sx + b - 1, sy + b, 2, 1, col); pBox(sx + b, sy + b - 1, 1, 2, col);
     }
   }
 
-  // CMB opaque badge centered cleanly while T > 3000K.
-  if (state.cosmos.Tcmb > 3000) {
-    ctx.textAlign = 'center';
-    ctx.font = '600 12px "Cascadia Mono", Consolas, monospace';
-    ctx.fillStyle = PAL.ink;
-    ctx.fillText(`T = ${Math.round(state.cosmos.Tcmb).toLocaleString()} K · Recombination at ~3,000 K`, cx, cy + Rmax * 0.56);
-    ctx.textAlign = 'left';
+  if (ui.dragRelayFrom !== null && ui.pointer) {
+    const src = state.wells[ui.dragRelayFrom];
+    if (src) {
+      const [ax, ay] = toPx(src.x, src.y);
+      const bx = (ui.pointer.x / vw) * targetW;
+      const by = (ui.pointer.y / vh) * targetH;
+      pLine(ax, ay, bx, by, '#ffcf72dd', 2);
+      drawSparkle(bx, by, 2, '#fff5cf');
+    }
   }
+
+  if (isAevum && record.opaqueCmb) {
+    for (let y = 0; y < targetH; y += 2) {
+      for (let x = (y % 4 === 0 ? 0 : 1); x < targetW; x += 2) pDot(x, y, '#0c162444');
+    }
+  }
+
   return hits;
 }
 
-// ---------- VIEW 2: BASIN (ISOMETRIC ARCHITECTURAL RELIEF SLAB) ----------
-function drawIsoTop(ctx, x, y, tw, th, fill, stroke) {
-  ctx.beginPath();
-  ctx.moveTo(x, y - th / 2);
-  ctx.lineTo(x + tw / 2, y);
-  ctx.lineTo(x, y + th / 2);
-  ctx.lineTo(x - tw / 2, y);
-  ctx.closePath();
-  ctx.fillStyle = fill;
-  ctx.fill();
-  if (stroke) {
-    ctx.strokeStyle = stroke;
-    ctx.lineWidth = 0.7;
-    ctx.stroke();
-  }
+// ---------- VIEW 2: KESTREL-SOUND-GRADE FULL-BLEED PIXEL ISLAND ----------
+function sample8(arr, u, v) {
+  const fx = clamp(u, 0, 1) * 7;
+  const fy = clamp(v, 0, 1) * 7;
+  const x0 = Math.floor(fx);
+  const y0 = Math.floor(fy);
+  const x1 = Math.min(7, x0 + 1);
+  const y1 = Math.min(7, y0 + 1);
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const a = arr[y0 * 8 + x0];
+  const b = arr[y0 * 8 + x1];
+  const c = arr[y1 * 8 + x0];
+  const d = arr[y1 * 8 + x1];
+  return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
 }
 
-function drawIsoSide(ctx, x, y, tw, th, h, side, fill) {
-  ctx.beginPath();
-  if (side === 'left') {
-    ctx.moveTo(x - tw / 2, y);
-    ctx.lineTo(x, y + th / 2);
-    ctx.lineTo(x, y + th / 2 + h);
-    ctx.lineTo(x - tw / 2, y + h);
-  } else {
-    ctx.moveTo(x + tw / 2, y);
-    ctx.lineTo(x, y + th / 2);
-    ctx.lineTo(x, y + th / 2 + h);
-    ctx.lineTo(x + tw / 2, y + h);
-  }
-  ctx.closePath();
-  ctx.fillStyle = fill;
-  ctx.fill();
+function moLava(v) {
+  return v > 0.7 ? '#ffd26b' : v > 0.56 ? '#e85d38' : '#4a3d45';
 }
 
-function renderBasin(ctx, W, H, state, cam, ui, nowSec) {
-  ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = PAL.paper;
-  ctx.fillRect(0, 0, W, H);
+function renderPixelIsland(canvas, state, cam, ui, nowSec) {
+  const vw0 = canvas.clientWidth || innerWidth;
+  // Match Kestrel Sound's ~576x344 sunlit pixel crispness!
+  const { vw, vh, targetW, targetH } = fitBuffer(canvas, vw0 < 720 ? 1.8 : 2.15);
+  const ctx = canvas.getContext('2d');
+  pxCtx = ctx;
+  ctx.imageSmoothingEnabled = false;
 
   const w = state.wells[state.focal.wellId];
   const g = state.focal.grid;
-  const n = 8;
-  const span = Math.min(W * 0.78, H * 0.74) * cam.zoom;
-  const tw = span / n;
-  const th = tw * 0.5;
-  const cx = W / 2 + cam.panX;
-  const cy = H * 0.34 + cam.panY;
-  const elevScale = tw * 0.14;
-  const proj = (ix, iy, z) => [cx + (ix - iy) * (tw / 2), cy + (ix + iy) * (th / 2) - z * elevScale];
+  const scrambled = state.focal.scrambledCues;
+  const hot = !w.hasRocky || w.temp > 338;
+  const cold = w.hasRocky && w.temp < 255;
+  const autumn = w.reservoir > 0.58 ? clamp((w.reservoir - 0.52) * 2.2) : 0;
 
-  // Soft architectural base shadow beneath floating relief slab.
-  ctx.beginPath();
-  const baseDrop = tw * 0.72;
-  const sN = proj(0, 0, 0);
-  const sE = proj(n, 0, 0);
-  const sS = proj(n, n, 0);
-  const sW = proj(0, n, 0);
-  ctx.moveTo(sN[0], sN[1] + baseDrop + 8);
-  ctx.lineTo(sE[0], sE[1] + baseDrop + 8);
-  ctx.lineTo(sS[0], sS[1] + baseDrop + 8);
-  ctx.lineTo(sW[0], sW[1] + baseDrop + 8);
-  ctx.closePath();
-  ctx.fillStyle = 'rgba(20,43,36,0.06)';
-  ctx.fill();
-
-  const compsByCell = new Map();
-  for (const c of state.focal.compartments) {
-    if (!compsByCell.has(c.cell)) compsByCell.set(c.cell, []);
-    compsByCell.get(c.cell).push(c);
+  // Smooth Bayer-dithered sunlit sky-sea backdrop (ZERO rigid stripes!).
+  const seaPal = hot
+    ? pRamp(['#3c1e2a', '#5f282f', '#8e3d33', '#bf5e3c'], 16)
+    : cold
+      ? pRamp(['#13263a', '#1e3c57', '#2f5d78', '#518aa3'], 16)
+      : scrambled
+        ? pRamp(['#23333c', '#334852', '#47616b', '#5d7a82'], 16)
+        : pRamp(['#18667d', '#218194', '#2ea1a8', '#52c4bd'], 16);
+  for (let y = 0; y < targetH; y += 2) {
+    const f = y / targetH;
+    for (let x = 0; x < targetW; x += 2) {
+      const bayer = (BAYER4[((x >> 1) & 3) + (((y >> 1) & 3) << 2)] / 16 - 0.5) * 0.14;
+      const idx = Math.round(clamp(f * 0.92 + Math.sin(x * 0.015) * 0.04 + bayer) * 16);
+      pBox(x, y, 2, 2, seaPal[idx]);
+    }
   }
-
-  const hits = [];
-  const layer = ui.basinLayer || 'habitat';
-  const linColors = ['#1c7774', '#b56822', '#3a668a', '#7c5c8c', '#5b8f55', '#b23f35'];
-
-  // Painter's order from back (0,0) to front (7,7).
-  for (let d = 0; d < n * 2 - 1; d++) {
-    for (let ix = 0; ix < n; ix++) {
-      const iy = d - ix;
-      if (iy < 0 || iy >= n) continue;
-      const i = iy * n + ix;
-      const z = g.z[i];
-      const m = g.moist[i];
-      const food = g.food[i];
-      const tox = g.tox[i];
-      const [px, py] = proj(ix, iy, z);
-
-      // Compute step drop vs south/east neighbors.
-      const zE = ix < n - 1 ? g.z[iy * n + (ix + 1)] : 0;
-      const zS = iy < n - 1 ? g.z[(iy + 1) * n + ix] : 0;
-      const hE = Math.max(ix === n - 1 ? tw * 0.42 : 0, (z - zE) * elevScale + (ix === n - 1 ? tw * 0.25 : 0));
-      const hS = Math.max(iy === n - 1 ? tw * 0.42 : 0, (z - zS) * elevScale + (iy === n - 1 ? tw * 0.25 : 0));
-
-      // Top diamond fill strictly maps to real simulation state!
-      let fill;
-      if (!w.hasRocky) {
-        fill = lerpCol('#d4b996', '#b8682f', clamp((state.cosmos.Tcmb - 300) / 3000));
-      } else if (layer === 'water') {
-        fill = lerpCol('#e4d5b7', PAL.aquaDeep, m);
-      } else if (layer === 'food') {
-        fill = lerpCol('#e3d6be', '#2f7a53', food);
-      } else if (layer === 'tox') {
-        fill = lerpCol('#e9e3d5', PAL.danger, clamp(tox * 2.2 + w.reservoir * 0.45));
-      } else if (layer === 'lineage') {
-        const list = compsByCell.get(i);
-        fill = list ? linColors[list[0].lineageId % linColors.length] : '#e4dfd2';
-      } else {
-        // Habitat composite: ochre dry rock -> aqua moisture -> moss living canopy -> subtle reservoir tint.
-        fill = w.hasSolvent ? lerpCol(PAL.sand, PAL.aqua, clamp(m * 0.72)) : PAL.rock;
-        if (w.hasSolvent && food > 0.25) fill = lerpCol(fill, PAL.moss, clamp((food - 0.25) * 0.9));
-        if (w.reservoir > 0.5) fill = lerpCol(fill, PAL.ochreLt, (w.reservoir - 0.5) * 0.5);
-      }
-
-      // Stratified cutaway rock / aquifer / byproduct sides on exposed faces.
-      if (hS > 0.5) {
-        drawIsoSide(ctx, px, py, tw, th, hS, 'left', ix === 0 || iy === n - 1 ? '#8a7e6d' : '#a89a85');
-        if (iy === n - 1 && w.hasSolvent) {
-          const aqH = Math.min(hS * 0.35, hS * Math.max(0.12, m * 0.5));
-          drawIsoSide(ctx, px, py + hS - aqH - 3, tw, th, aqH, 'left', '#3b8c94');
-          if (w.reservoir > 0.08) {
-            drawIsoSide(ctx, px, py + 3, tw, th, Math.max(2, hS * w.reservoir * 0.16), 'left', '#c4833e');
-          }
-        }
-      }
-      if (hE > 0.5) {
-        drawIsoSide(ctx, px, py, tw, th, hE, 'right', '#6e6456');
-        if (ix === n - 1 && w.hasSolvent) {
-          const aqH = Math.min(hE * 0.35, hE * Math.max(0.12, m * 0.5));
-          drawIsoSide(ctx, px, py + hE - aqH - 3, tw, th, aqH, 'right', '#296c75');
-          if (w.reservoir > 0.08) {
-            drawIsoSide(ctx, px, py + 3, tw, th, Math.max(2, hE * w.reservoir * 0.16), 'right', '#9b6229');
-          }
-        }
-      }
-
-      const stroke = ui.selectedCell === i ? PAL.ink : 'rgba(20,43,36,0.18)';
-      drawIsoTop(ctx, px, py, tw, th, fill, stroke);
-      if (ui.selectedCell === i) {
-        drawIsoTop(ctx, px, py, tw * 0.86, th * 0.86, 'rgba(255,255,255,0.2)', PAL.ink);
-      }
-
-      // Sculpted architectural pass barrier wall seated cleanly along both seam directions.
-      if (!g.barrierOpen) {
-        const wallH = Math.max(6, tw * 0.22);
-        if (ix < n - 1 && g.west[i] !== g.west[iy * n + (ix + 1)]) {
-          ctx.beginPath();
-          ctx.moveTo(px + tw * 0.5, py);
-          ctx.lineTo(px, py + th * 0.5);
-          ctx.lineTo(px, py + th * 0.5 - wallH);
-          ctx.lineTo(px + tw * 0.5, py - wallH);
-          ctx.closePath();
-          ctx.fillStyle = PAL.danger;
-          ctx.fill();
-        }
-        if (iy < n - 1 && g.west[i] !== g.west[(iy + 1) * n + ix]) {
-          ctx.beginPath();
-          ctx.moveTo(px - tw * 0.5, py);
-          ctx.lineTo(px, py + th * 0.5);
-          ctx.lineTo(px, py + th * 0.5 - wallH);
-          ctx.lineTo(px - tw * 0.5, py - wallH);
-          ctx.closePath();
-          ctx.fillStyle = '#9e352d';
-          ctx.fill();
-        }
-      }
-
-      // Nested geometric compartment glyph sitting cleanly on the diamond!
-      const list = compsByCell.get(i);
-      if (list && list.length) {
-        const c = list[0];
-        const gy = py - 3;
-        const gr = Math.max(4, Math.min(tw * 0.26, 4 + c.N * 1.9));
-        if (c.coop) {
-          ctx.beginPath();
-          ctx.arc(px, gy, gr, 0, Math.PI * 2);
-          ctx.fillStyle = PAL.card;
-          ctx.fill();
-          ctx.strokeStyle = PAL.teal;
-          ctx.lineWidth = 1.9;
-          ctx.stroke();
-          // Energy fill inner core.
-          ctx.beginPath();
-          ctx.arc(px, gy, gr * clamp(c.energy / 1.2, 0.25, 0.72), 0, Math.PI * 2);
-          ctx.fillStyle = PAL.teal;
-          ctx.fill();
-        } else {
-          // Hollow spiky diamond for cheater compartment.
-          ctx.save();
-          ctx.translate(px, gy);
-          ctx.rotate(Math.PI / 4);
-          ctx.fillStyle = PAL.card;
-          ctx.strokeStyle = PAL.danger;
-          ctx.lineWidth = 1.7;
-          ctx.fillRect(-gr * 0.85, -gr * 0.85, gr * 1.7, gr * 1.7);
-          ctx.strokeRect(-gr * 0.85, -gr * 0.85, gr * 1.7, gr * 1.7);
-          ctx.restore();
-        }
-        // Predictive memory crosshair pip.
-        if (c.memBits > 0) {
-          const pulse = 0.75 + 0.25 * Math.sin(nowSec * 3.2 + c.id);
-          ctx.beginPath();
-          ctx.arc(px, gy, 2.1 * pulse, 0, Math.PI * 2);
-          ctx.fillStyle = state.focal.scrambledCues ? PAL.danger : PAL.ochre;
-          ctx.fill();
-        }
-        // Cumulative knowledge orbit pip.
-        if (w.knowledge >= 1.2) {
-          const a = nowSec * 1.1 + c.id;
-          ctx.beginPath();
-          ctx.arc(px + Math.cos(a) * (gr + 3.2), gy + Math.sin(a) * (gr + 3.2) * 0.6, 1.4, 0, Math.PI * 2);
-          ctx.fillStyle = PAL.ink;
-          ctx.fill();
-        }
-        // Eigen error-stress fracture line.
-        if (w.errRatio > 0.9) {
-          ctx.beginPath();
-          ctx.moveTo(px - gr, gy - gr * 0.6);
-          ctx.lineTo(px + gr * 0.4, gy + gr * 0.8);
-          ctx.strokeStyle = PAL.danger;
-          ctx.lineWidth = 1.1;
-          ctx.stroke();
-        }
-        hits.push({ kind: 'comp', id: c.id, cell: i, x: px, y: gy, r: gr + 6 });
-      }
-      hits.push({ kind: 'cell', id: i, x: px, y: py, r: th * 0.55 });
+  // Sparkling sunlit water flecks (or drifting polar stars/aurora on cold worlds).
+  for (let i = 0; i < 190; i++) {
+    const wx = (rand(i, 31) * targetW + Math.sin(nowSec * 0.65 + i) * 5 + targetW) % targetW;
+    const wy = rand(i, 59) * targetH;
+    if (cold && wy < targetH * 0.25 && i % 3 === 0) {
+      pDot(wx, wy, Math.sin(nowSec * 2 + i) > 0.2 ? '#e9f7ffbb' : '#8fd8ff66');
+    } else {
+      const col = hot ? '#ffa86644' : cold ? '#c4ecff44' : '#d2fff566';
+      pBox(wx, wy, 2 + (i % 4), 1, col);
+    }
+  }
+  // Soft aurora ribbons on icy worlds.
+  if (cold) {
+    for (let x = 0; x < targetW; x += 3) {
+      const ay = 26 + Math.sin(x * 0.02 + nowSec * 0.4) * 10;
+      pBox(x, ay, 3, 6, '#7ee3cb1e');
+      pBox(x, ay + 6, 3, 4, '#6aa9ff16');
+    }
+  }
+  // Gentle birds over living worlds.
+  if (w.hasSolvent && w.tier >= 2) {
+    for (let i = 0; i < 5; i++) {
+      const bx = ((targetW * 0.5 + nowSec * (8 + i * 1.2) + i * 32) % (targetW + 30)) - 15;
+      const by = targetH * 0.14 + Math.sin(nowSec * 0.9 + i * 1.4) * 8 + i * 5;
+      drawBird(bx, by, nowSec * 5 + i * 2);
     }
   }
 
-  // Clear environmental banner if well has no solvent yet.
-  if (!w.hasSolvent) {
-    ctx.fillStyle = '#fbf9f3ee';
-    ctx.strokeStyle = PAL.rule;
-    ctx.lineWidth = 1;
-    const bw = 278;
-    ctx.fillRect(W / 2 - bw / 2, H - 56, bw, 32);
-    ctx.strokeRect(W / 2 - bw / 2, H - 56, bw, 32);
-    ctx.fillStyle = PAL.ink;
-    ctx.textAlign = 'center';
-    ctx.font = '550 11.5px "Cascadia Mono", Consolas, monospace';
-    const msg = !w.hasRocky
-      ? `Awaiting Z ≥ 0.09 (now ${w.Z.toFixed(3)})`
-      : `Outside liquid window (T = ${Math.round(w.temp)} K)`;
-    ctx.fillText(msg, W / 2, H - 36);
-    ctx.textAlign = 'left';
+  // Build crisp 32x32 island heightfield blending real 8x8 basin data with alpine peaks + pass fjord!
+  const M = 32;
+  const cx = Math.round(targetW / 2 + cam.panX * 0.45);
+  const stepX = (vw0 < 720 ? 5.2 : 6.4) * cam.zoom;
+  const stepY = stepX * 0.5;
+  const diamR = Math.max(3, Math.round(stepY));
+  const cy = Math.round(targetH * 0.49 - (M - 1) * stepY * 0.96 + cam.panY * 0.45);
+  const hScale = 5.4 * cam.zoom;
+
+  const Z = new Float32Array(M * M);
+  const M_MOIST = new Float32Array(M * M);
+  const M_FOOD = new Float32Array(M * M);
+  const SEAM = new Uint8Array(M * M);
+  const COAST = new Uint8Array(M * M);
+
+  for (let iy = 0; iy < M; iy++) {
+    for (let ix = 0; ix < M; ix++) {
+      const k = iy * M + ix;
+      const u = ix / (M - 1);
+      const v = iy / (M - 1);
+      const edge = Math.min(ix, iy, M - 1 - ix, M - 1 - iy);
+      const islandMask = clamp((edge - 0.6) / 3.2);
+      // Sculpted twin-peak island framing lush green meadows and a scenic central pass.
+      const westRidge = Math.exp(-(((u - 0.25) / 0.17) ** 2) - ((v - 0.31) / 0.20) ** 2) * 2.85;
+      const eastRidge = Math.exp(-(((u - 0.74) / 0.18) ** 2) - ((v - 0.34) / 0.21) ** 2) * 2.35;
+      const meadowBase = Math.exp(-(((u - 0.5) / 0.45) ** 2) - ((v - 0.56) / 0.39) ** 2) * 1.15;
+      const kernelZ = sample8(g.z, u, v) * 0.38;
+      const detail = (fbm(u * 5.2 + w.id * 0.7, v * 5.2) - 0.48) * 1.1;
+      // Crisp central pass running down u ≈ 0.50 (matching kernel west/east split!).
+      const passDist = Math.abs(u - 0.5 + Math.sin(v * 6 + w.id) * 0.03);
+      const inPass = passDist < 0.068;
+      const nearPass = passDist < 0.105;
+      SEAM[k] = inPass ? 1 : 0;
+
+      // Carve bays at north & south ends of the pass; flood whole pass when barrier is severed!
+      const bayCarve = (!g.barrierOpen && nearPass)
+        ? 4.2
+        : inPass
+          ? (v < 0.22 || v > 0.74 ? 2.4 : 0.65)
+          : 0;
+      let rawZ = (kernelZ + westRidge + eastRidge + meadowBase + detail) * islandMask - bayCarve;
+      if (cold) rawZ += Math.max(0, fbm(u * 7.5 + 2, v * 7.5) - 0.44) * 2.2 * islandMask;
+      if (hot) rawZ += Math.max(0, fbm(u * 6.5 + 5, v * 6.5) - 0.4) * 2.2 * islandMask;
+      if (edge <= 1) rawZ = -0.35;
+      Z[k] = rawZ;
+      M_MOIST[k] = sample8(g.moist, u, v);
+      M_FOOD[k] = sample8(g.food, u, v);
+      COAST[k] = rawZ > 0.22 ? 1 : 0;
+    }
   }
+
+  const proj = (ix, iy, z) => [cx + (ix - iy) * stepX, cy + (ix + iy) * stepY - Math.max(0, z) * hScale];
+  const props = []; // Depth-sorted trees, cottages, boulders, spire, and creatures!
+  const seamMid = [];
+
+  for (let d = 0; d < M * 2 - 1; d++) {
+    for (let ix = 0; ix < M; ix++) {
+      const iy = d - ix;
+      if (iy < 0 || iy >= M) continue;
+      const k = iy * M + ix;
+      const z = Z[k];
+      const moist = M_MOIST[k];
+      const food = M_FOOD[k];
+      const isPass = SEAM[k] === 1;
+      const u = ix / (M - 1);
+      const v = iy / (M - 1);
+      const [px, py] = proj(ix, iy, z);
+      const isBorder = ix === M - 1 || iy === M - 1;
+
+      // Stratified geological cutaway block matching Kestrel Sound.
+      if (isBorder) {
+        const drop = Math.round(18 * cam.zoom);
+        const half = Math.ceil(stepX);
+        for (let q = -half; q < half; q++) {
+          const right = q >= 0;
+          const base = py + diamR - 1 - Math.floor(Math.abs(q + 0.5) / 2);
+          for (let h = 0; h <= drop; h++) {
+            let c;
+            if (hot) c = h < 3 ? (right ? '#7e3128' : '#a84734') : h < 8 ? (right ? '#4e3536' : '#6e4944') : (right ? '#312329' : '#432f33');
+            else if (cold) c = h < 3 ? (right ? '#3c7794' : '#5aa0b8') : h < 8 ? (right ? '#284a61' : '#3a667d') : (right ? '#303b4a' : '#445261');
+            else {
+              c = h < 2 ? (right ? '#328c99' : '#50b4b1')
+                : h < 5 ? (right ? '#247789' : '#2a939d')
+                  : h < 9 ? (right ? '#216476' : '#277e8d')
+                    : h < 12 ? (right ? '#493e40' : '#6a5950')
+                      : h < 15 ? (w.reservoir > 0.3 ? (right ? '#a37148' : '#c9945f') : (right ? '#89664f' : '#ad8966'))
+                        : (right ? '#473c3f' : '#624d47');
+            }
+            pDot(px + q, base + h, c);
+          }
+        }
+      }
+
+      // Directional sunlight slope shading.
+      const zE = ix < M - 1 ? Z[k + 1] : z;
+      const zS = iy < M - 1 ? Z[k + M] : z;
+      const shade = clamp((zE - zS) * 0.32, -0.32, 0.32);
+
+      // Terrain color palette strictly anchored to live physics!
+      let topC;
+      if (z <= 0.22) {
+        const shim = 0.5 + 0.5 * Math.sin(nowSec * 2.5 + ix * 0.6 + iy * 0.5);
+        if (hot) topC = pMix('#853227', '#ff8c42', shim * 0.45);
+        else if (cold) topC = pMix('#356c8a', '#7dc7de', shim * 0.35);
+        else if (!g.barrierOpen && isPass) topC = shim > 0.6 ? '#76f2df' : '#2fa6b5';
+        else topC = pMix('#2f9ca8', '#6ce0d2', shim * 0.28 + (rand(ix, iy, 2) > 0.85 ? 0.25 : 0));
+      } else if (hot) {
+        const lf = fbm(u * 9, v * 9 + nowSec * 0.14);
+        topC = z > 2.2 ? pMix('#463a40', '#705e60', clamp(0.5 - shade)) : moLava(lf);
+      } else if (cold) {
+        topC = z > 2.6 ? '#f4fbff' : z > 1.3 ? pMix('#83b2c9', '#d2ebf5', clamp(0.5 - shade)) : pMix('#4c7c96', '#76abc2', clamp(0.5 - shade));
+      } else {
+        const sand = z < 0.65;
+        const rock = z > 2.25;
+        const snow = z > 3.05;
+        if (snow) topC = pMix('#ddebe9', '#fffce8', clamp(0.62 - shade));
+        else if (rock) topC = pMix('#808880', '#c9c7b7', clamp(0.55 - shade));
+        else if (sand) topC = pMix('#dab872', '#f5e1a8', clamp(0.55 - shade));
+        else {
+          const lush = pMix('#98be62', '#4c9858', clamp(food * 0.7 + moist * 0.42));
+          topC = autumn > 0.1 ? pMix(lush, '#d1984d', autumn * 0.55) : lush;
+          topC = shade < 0 ? pMix(topC, '#e8eea0', -shade * 0.55) : pMix(topC, '#295742', shade * 0.72);
+        }
+      }
+
+      // Bioluminescent jade RAF pools in damp lowlands when chemistry closes!
+      if (w.rafClosed && w.hasSolvent && !hot && !cold && z > 0.24 && z < 1.15 && moist > 0.48 && rand(ix, iy, w.id) > 0.72) {
+        topC = Math.sin(nowSec * 3 + ix + iy) > 0 ? '#76ffe3' : '#2dc2b3';
+      }
+
+      // Draw soil/stone/snow cliff risers cleanly ONLY on exposed SW/SE faces BEFORE top diamond!
+      const zFaceS = iy < M - 1 ? Math.max(0, Z[k + M]) : 0;
+      const zFaceE = ix < M - 1 ? Math.max(0, Z[k + 1]) : 0;
+      const half = Math.ceil(stepX);
+      if (!isBorder && z > 0.2) {
+        const isSnowTop = !hot && !cold && z > 3.05;
+        const isRockTop = !hot && !cold && z > 2.25;
+        const leftCol = hot ? '#6b4744' : cold ? (z > 2.6 ? '#b8d7e6' : '#6390ab') : isSnowTop ? '#c9dbdb' : isRockTop ? '#8f9691' : '#b2875b';
+        const rightCol = hot ? '#402c30' : cold ? (z > 2.6 ? '#85aac0' : '#40657d') : isSnowTop ? '#97b2b5' : isRockTop ? '#606b6b' : '#78573f';
+        if (z > zFaceS + 0.12) {
+          const chS = Math.min(20, Math.ceil((z - zFaceS) * hScale + 3));
+          for (let q = -half; q < 0; q++) {
+            const topY = py + diamR - Math.floor(Math.abs(q + 0.5) / 2) - 1;
+            pBox(px + q, topY, 1, chS, leftCol);
+          }
+        }
+        if (z > zFaceE + 0.12) {
+          const chE = Math.min(20, Math.ceil((z - zFaceE) * hScale + 3));
+          for (let q = 0; q < half; q++) {
+            const topY = py + diamR - Math.floor(Math.abs(q + 0.5) / 2) - 1;
+            pBox(px + q, topY, 1, chE, rightCol);
+          }
+        }
+      }
+
+      pDiamond(px, py, diamR, topC);
+
+      // Coastal white foam flecks along water edges.
+      if (z <= 0.22 && (ix > 0 && COAST[k - 1] || iy > 0 && COAST[k - M] || ix < M - 1 && COAST[k + 1] || iy < M - 1 && COAST[k + M])) {
+        if (Math.sin(nowSec * 2.8 + ix * 1.1 + iy * 0.7) > -0.25 && !hot) {
+          pBox(px - 2, py, 3, 1, cold ? '#eef9ffaa' : '#eafff9cc');
+        }
+      }
+
+      if (isPass && iy > 6 && iy < M - 7) seamMid.push([px, py, z]);
+
+      // Wooden bridge connecting east/west halves when open; two shoreline beacons when severed!
+      if (iy === 15 && isPass && z > 0.1 && g.barrierOpen && w.tier >= 4) {
+        pBox(px - 5, py - 1, 10, 2, '#9e6b43');
+        pBox(px - 5, py - 2, 10, 1, '#e8c488');
+      }
+      if (!g.barrierOpen && iy === 15 && (ix === 12 || ix === 20) && z > 0.15) {
+        props.push({ y: py + 4, fn: () => { pBox(px - 2, py - 9, 5, 9, '#9e322a'); pBox(px - 2, py - 9, 5, 2, '#e2745e'); pBox(px - 1, py - 11, 3, 2, '#ffe98a'); } });
+      }
+
+      // Queue depth-sorted trees, wildflowers, rocks, and cottages!
+      if (!hot && !cold && w.hasSolvent && z > 0.72 && !isPass) {
+        const r1 = rand(ix, iy, w.id + 5);
+        if (z > 1.75 && z < 3.45 && r1 > 0.76) {
+          props.push({ y: py, fn: () => drawFir(px, py - 1, Math.floor(rand(ix, iy, 3) * 2), z > 2.9 ? 0.65 : 0, rand(ix, iy, 9)) });
+        } else if (z > 0.85 && z <= 1.75 && food > 0.25 && r1 > 0.79) {
+          props.push({ y: py, fn: () => drawShrub(px, py - 1, Math.floor(rand(ix, iy, 4) * 2), rand(ix, iy, 11), autumn) });
+        } else if (r1 > 0.66 && r1 <= 0.71 && z > 0.8 && z < 2.2) {
+          props.push({ y: py, fn: () => drawHerbs(px, py, rand(ix, iy, 14)) });
+        } else if (r1 > 0.62 && r1 <= 0.65 && z > 1.1) {
+          props.push({ y: py, fn: () => drawRock(px, py, 2 + (ix % 2), false) });
+        }
+        // Cozy lit cottages tucked into sunny clearings!
+        if (w.tier >= 5 && z > 0.8 && z < 2.1 && rand(ix, iy, w.id + 77) > 0.962) {
+          const lit = w.knowledge >= 2;
+          props.push({ y: py + 1, fn: () => drawCottage(px, py - 1, Math.floor(w.knowledge / 4), lit, nowSec + ix) });
+        }
+      } else if (cold && z > 0.65 && !isPass && rand(ix, iy, w.id + 33) > 0.92) {
+        props.push({ y: py, fn: () => drawRock(px, py, 2 + (iy % 2), true) });
+      }
+    }
+  }
+
+  // Tier-6 brass launch spire on the western alpine ridge + rising rocket!
+  if (w.tier >= 6) {
+    const sxI = 9;
+    const syI = 9;
+    const [sx, sy] = proj(sxI, syI, Math.max(0.5, Z[syI * M + sxI]));
+    props.push({
+      y: sy + 2,
+      fn: () => {
+        drawSpire(sx, sy - 2, nowSec);
+        const rPhase = (nowSec * 0.24) % 1;
+        if (rPhase < 0.72) {
+          const rx = sx + rPhase * 16;
+          const ry = sy - 22 - rPhase * rPhase * 150;
+          if (ry > -10) {
+            pBox(rx - 1, ry - 2, 2, 4, '#fff8de');
+            pDot(rx, ry + 3, '#ff9848');
+            if (Math.sin(nowSec * 40 + rPhase * 100) > -0.2) pDot(rx - 1, ry + 5, '#ffd77888');
+          }
+        }
+      },
+    });
+  }
+
+  // Place live cooperators/raiders STRICTLY on dry inland tiles (capped at 16 for clean readability!).
+  const hits = [];
+  const visibleComps = state.focal.compartments.slice(0, 16);
+  for (const c of visibleComps) {
+    const gx = (c.cell % 8) / 7;
+    const gy = ((c.cell / 8) | 0) / 7;
+    let ix = clamp(Math.round(5 + gx * (M - 11)), 4, M - 5);
+    const iy = clamp(Math.round(5 + gy * (M - 11)), 4, M - 5);
+    let cz = Z[iy * M + ix];
+    if (cz <= 0.35 || SEAM[iy * M + ix]) {
+      // Shift inland onto a solid meadow/ridge tile away from the water channel.
+      const step = ix < M / 2 ? -1 : 1;
+      let found = false;
+      for (let d = 1; d <= 6; d++) {
+        const tx = clamp(ix + step * d, 4, M - 5);
+        if (Z[iy * M + tx] > 0.45 && !SEAM[iy * M + tx]) {
+          ix = tx;
+          cz = Z[iy * M + tx];
+          found = true;
+          break;
+        }
+      }
+      if (!found) continue;
+    }
+    const [px, py] = proj(ix, iy, cz);
+    const hop = Math.sin(nowSec * 4.5 + c.id * 1.7) > 0.85 ? 1 : 0;
+    const blink = Math.sin(nowSec * 1.8 + c.id * 7) > 0.96;
+    props.push({
+      y: py + 1.5,
+      fn: () => {
+        drawPika(px, py, clamp(c.energy / 1.1), Boolean(c.coop), c.id % 2 === 0, hop, blink);
+        if (c.memBits > 0) {
+          const my = py - 15 - Math.round(Math.sin(nowSec * 3 + c.id));
+          pDot(px, my, scrambled ? '#f06e5c' : '#ffcf72');
+        }
+      },
+    });
+    hits.push({ kind: 'comp', id: c.id, x: (px / targetW) * vw, y: ((py - 5) / targetH) * vh, r: 16 });
+  }
+
+  props.sort((a, b) => a.y - b.y);
+  for (const pr of props) pr.fn();
+
+  // Clickable central pass seam!
+  if (seamMid.length) {
+    const mid = seamMid[Math.floor(seamMid.length / 2)];
+    hits.push({ kind: 'pass', x: (mid[0] / targetW) * vw, y: (mid[1] / targetH) * vh, r: 36 });
+  }
+
+  if (hot) {
+    for (let i = 0; i < 26; i++) {
+      const ex = rand(i, 4) * targetW;
+      const ey = targetH - ((nowSec * 18 + i * 29) % targetH);
+      pDot(ex, ey, i % 2 ? '#ffb95e' : '#f06e5c');
+    }
+  } else if (cold) {
+    for (let i = 0; i < 34; i++) {
+      const sx = (rand(i, 8) * targetW + nowSec * 6) % targetW;
+      const sy = (nowSec * 14 + i * 31) % targetH;
+      pDot(sx, sy, '#eef7ffaa');
+    }
+  }
+
   return hits;
 }
 
-// ---------- VIEW 3: NETWORK (RAF CLOSURE + COOPERATION/KNOWLEDGE GRAPH) ----------
-function renderNetwork(ctx, W, H, state, nowSec) {
+// ---------- Compact Lab Drawer Visualizations (Ladder SVG + RAF/Coop Mini-Canvas) ----------
+function renderMiniNetwork(canvas, state) {
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const W = (canvas.width = canvas.clientWidth * 2 || 620);
+  const H = (canvas.height = canvas.clientHeight * 2 || 316);
   ctx.clearRect(0, 0, W, H);
-  ctx.fillStyle = PAL.paper;
-  ctx.fillRect(0, 0, W, H);
-
   const w = state.wells[state.focal.wellId];
-  const leftCx = W * 0.28;
-  const rightCx = W * 0.72;
+  const lCx = W * 0.27;
+  const rCx = W * 0.73;
   const cy = H * 0.52;
-  const rad = Math.min(W * 0.19, H * 0.30);
+  const rad = Math.min(W * 0.19, H * 0.34);
 
-  // Subtle vertical divider rule.
-  ctx.strokeStyle = PAL.rule;
-  ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(W / 2, 54); ctx.lineTo(W / 2, H - 48); ctx.stroke();
-
-  // Panel headers.
-  ctx.font = '600 10.5px "Cascadia Mono", Consolas, monospace';
-  ctx.fillStyle = PAL.muted;
-  ctx.textAlign = 'center';
-  ctx.fillText(`RAF REACTION CLOSURE (${w.rafSize} ACTIVE)`, leftCx, 62);
-  ctx.fillText(`COMPARTMENT COOPERATION (N=${w.pop}, K=${w.knowledge.toFixed(1)})`, rightCx, 62);
-
-  // --- Left: RAF Bipartite Reaction Ring ---
-  const spPos = [];
+  const sp = [];
   for (let s = 0; s < 8; s++) {
     const a = -Math.PI + (s / 8) * Math.PI * 2;
-    spPos.push([leftCx + Math.cos(a) * rad, cy + Math.sin(a) * rad]);
+    sp.push([lCx + Math.cos(a) * rad, cy + Math.sin(a) * rad]);
   }
-  const rxSet = new Set(w.rafReactions || []);
-  const maskSet = new Set(state.focal.rafMask || []);
-  // Subtle food-to-product input arcs showing how closed RAF cycles are food-generated.
+  // Honest sync: only highlight reaction arcs when RAF is currently populated/closed.
+  const rxSet = new Set(w.rafSize > 0 ? w.rafReactions || [] : []);
   for (const r of REACTIONS) {
-    if (!rxSet.has(r.id)) continue;
-    for (const fi of r.in) {
-      if (fi > 1) continue;
-      ctx.beginPath();
-      ctx.moveTo(spPos[fi][0], spPos[fi][1]);
-      ctx.quadraticCurveTo(leftCx, cy, spPos[r.out][0], spPos[r.out][1]);
-      ctx.strokeStyle = 'rgba(181,104,34,0.22)';
-      ctx.lineWidth = 1.0;
-      ctx.stroke();
-    }
-  }
-  for (const r of REACTIONS) {
-    const inRaf = rxSet.has(r.id);
-    const catalyzed = maskSet.has(r.id);
-    const pOut = spPos[r.out];
-    const pCat = spPos[r.cat];
+    const on = rxSet.has(r.id);
     ctx.beginPath();
-    ctx.moveTo(pCat[0], pCat[1]);
-    ctx.quadraticCurveTo(leftCx, cy, pOut[0], pOut[1]);
-    if (inRaf) {
-      ctx.strokeStyle = PAL.teal;
-      ctx.lineWidth = 2.0;
-    } else if (catalyzed) {
-      ctx.strokeStyle = 'rgba(181,104,34,0.4)';
-      ctx.setLineDash([4, 3]);
-      ctx.lineWidth = 1.1;
-    } else {
-      ctx.strokeStyle = 'rgba(180,170,152,0.22)';
-      ctx.setLineDash([2, 4]);
-      ctx.lineWidth = 0.8;
-    }
+    ctx.moveTo(sp[r.cat][0], sp[r.cat][1]);
+    ctx.quadraticCurveTo(lCx, cy, sp[r.out][0], sp[r.out][1]);
+    ctx.strokeStyle = on ? '#7ee3cb' : '#ffffff22';
+    ctx.lineWidth = on ? 2.4 : 1;
     ctx.stroke();
-    ctx.setLineDash([]);
   }
   for (let s = 0; s < 8; s++) {
-    const [x, y] = spPos[s];
-    const isFood = s < 2;
-    const conc = isFood ? 1 : w.speciesConc[s] || 0;
-    const inRaf = (w.rafSpecies || []).includes(s);
-    if (isFood) {
-      ctx.fillStyle = PAL.ochreSoft;
-      ctx.strokeStyle = PAL.ochre;
-      ctx.lineWidth = 1.5;
-      ctx.fillRect(x - 10, y - 10, 20, 20);
-      ctx.strokeRect(x - 10, y - 10, 20, 20);
-    } else {
-      ctx.beginPath();
-      ctx.arc(x, y, 10 + conc * 5, 0, Math.PI * 2);
-      ctx.fillStyle = inRaf ? lerpCol(PAL.card, PAL.teal, 0.25 + conc * 0.65) : PAL.card;
-      ctx.fill();
-      ctx.strokeStyle = inRaf ? PAL.teal : PAL.rule;
-      ctx.lineWidth = inRaf ? 1.8 : 1.1;
-      ctx.stroke();
-    }
-    ctx.fillStyle = inRaf && conc > 0.5 && !isFood ? '#fff' : PAL.ink;
-    ctx.font = '600 9.5px "Cascadia Mono", Consolas, monospace';
-    ctx.fillText(isFood ? `F${s}` : `S${s}`, x, y + 3.5);
+    ctx.beginPath();
+    ctx.arc(sp[s][0], sp[s][1], s < 2 ? 9 : 11, 0, Math.PI * 2);
+    ctx.fillStyle = s < 2 ? '#ffcf72' : w.rafSize > 0 && (w.rafSpecies || []).includes(s) ? '#1f7a76' : '#1d313d';
+    ctx.fill();
   }
+  ctx.fillStyle = '#dbe7e4';
+  ctx.font = 'bold 18px Consolas,monospace';
+  ctx.textAlign = 'center';
+  ctx.fillText(`RAF ${w.rafSize} rx`, lCx, 28);
+  ctx.fillText(state.focal.grid.barrierOpen ? `Coop N=${w.pop}` : `Split N_eff=${w.Neff}`, rCx, 28);
 
-  // --- Right: Compartment Cooperation & Horizontal Knowledge Graph ---
-  const comps = state.focal.compartments.slice(0, 24);
-  if (!comps.length) {
-    ctx.fillStyle = PAL.muted;
-    ctx.font = '12px "Cascadia Mono", Consolas, monospace';
-    ctx.fillText('No active compartments yet', rightCx, cy);
-  } else {
-    const severed = !state.focal.grid.barrierOpen;
-    const cPos = new Array(comps.length);
-    if (severed) {
-      const westIdx = [];
-      const eastIdx = [];
-      comps.forEach((c, i) => (state.focal.grid.west[c.cell] ? westIdx : eastIdx).push(i));
-      const layoutHalf = (list, cxHalf) => {
-        const rr = Math.min(rad * 0.44, 18 + list.length * 4.5);
-        list.forEach((ci, k) => {
-          const a = -Math.PI / 2 + (k / Math.max(1, list.length)) * Math.PI * 2;
-          cPos[ci] = [cxHalf + Math.cos(a) * rr, cy + Math.sin(a) * rr];
-        });
-      };
-      layoutHalf(westIdx, rightCx - rad * 0.62);
-      layoutHalf(eastIdx, rightCx + rad * 0.62);
-      // Draw crisp vermilion dashed barrier dividing the two isolated communities.
-      ctx.beginPath();
-      ctx.moveTo(rightCx, cy - rad * 0.92);
-      ctx.lineTo(rightCx, cy + rad * 0.92);
-      ctx.strokeStyle = 'rgba(178,63,53,0.55)';
-      ctx.lineWidth = 1.4;
-      ctx.setLineDash([5, 4]);
-      ctx.stroke();
-      ctx.setLineDash([]);
-      ctx.fillStyle = PAL.danger;
-      ctx.font = '600 9px "Cascadia Mono", Consolas, monospace';
-      ctx.fillText(`WEST (${westIdx.length})`, rightCx - rad * 0.62, cy + rad * 0.92);
-      ctx.fillText(`EAST (${eastIdx.length})`, rightCx + rad * 0.62, cy + rad * 0.92);
-    } else {
-      comps.forEach((c, idx) => {
-        const a = -Math.PI / 2 + (idx / comps.length) * Math.PI * 2;
-        cPos[idx] = [rightCx + Math.cos(a) * rad * 0.94, cy + Math.sin(a) * rad * 0.94];
-      });
-    }
-    const decaying = w.Neff < state.activity.Nc;
-    for (let i = 0; i < comps.length; i++) {
-      for (let j = i + 1; j < comps.length; j++) {
-        const sameHalf = state.focal.grid.west[comps[i].cell] === state.focal.grid.west[comps[j].cell];
-        if (!state.focal.grid.barrierOpen && !sameHalf) continue;
-        if ((i + j) % 3 !== 0 && j !== i + 1) continue;
-        ctx.beginPath();
-        ctx.moveTo(cPos[i][0], cPos[i][1]);
-        ctx.lineTo(cPos[j][0], cPos[j][1]);
-        ctx.strokeStyle = decaying ? 'rgba(178,63,53,0.2)' : 'rgba(28,119,116,0.28)';
-        ctx.lineWidth = decaying ? 0.8 : 1.1;
-        ctx.stroke();
-        if (!decaying && w.knowledge > 0.6 && (i + j) % 5 === 0) {
-          const u = (nowSec * 0.45 + i * 0.2) % 1;
-          ctx.beginPath();
-          ctx.arc(lerp(cPos[i][0], cPos[j][0], u), lerp(cPos[i][1], cPos[j][1], u), 1.8, 0, Math.PI * 2);
-          ctx.fillStyle = PAL.ochre;
-          ctx.fill();
-        }
-      }
-    }
-    for (let i = 0; i < comps.length; i++) {
-      const c = comps[i];
-      const [x, y] = cPos[i];
-      const r = 4.5 + c.N * 1.4;
-      if (c.coop) {
-        ctx.beginPath();
-        ctx.arc(x, y, r, 0, Math.PI * 2);
-        ctx.fillStyle = PAL.teal;
-        ctx.fill();
-        ctx.strokeStyle = PAL.card;
-        ctx.lineWidth = 1.2;
-        ctx.stroke();
-      } else {
-        ctx.save();
-        ctx.translate(x, y);
-        ctx.rotate(Math.PI / 4);
-        ctx.fillStyle = PAL.card;
-        ctx.strokeStyle = PAL.danger;
-        ctx.lineWidth = 1.8;
-        ctx.fillRect(-r * 0.85, -r * 0.85, r * 1.7, r * 1.7);
-        ctx.strokeRect(-r * 0.85, -r * 0.85, r * 1.7, r * 1.7);
-        ctx.restore();
-      }
-      if (c.memBits > 0) {
-        ctx.beginPath();
-        ctx.arc(x, y, 2, 0, Math.PI * 2);
-        ctx.fillStyle = state.focal.scrambledCues ? PAL.danger : '#fff';
-        ctx.fill();
-      }
-    }
-  }
-  ctx.textAlign = 'left';
-  return [];
-}
-
-// Render miniature Galaxy GHZ overview when inside Basin or Network views.
-function renderMiniGalaxy(canvas, state, record, lens) {
-  const dpr = Math.min(2, devicePixelRatio || 1);
-  const w = canvas.clientWidth || 118;
-  const h = canvas.clientHeight || 118;
-  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
-    canvas.width = Math.round(w * dpr);
-    canvas.height = Math.round(h * dpr);
-  }
-  const ctx = canvas.getContext('2d');
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  ctx.clearRect(0, 0, w, h);
-  const cx = w / 2;
-  const cy = h / 2;
-  const Rmax = Math.min(w, h) * 0.43;
-
-  ctx.beginPath();
-  ctx.arc(cx, cy, (11 / 16.5) * Rmax, 0, Math.PI * 2);
-  ctx.arc(cx, cy, (6 / 16.5) * Rmax, 0, Math.PI * 2, true);
-  ctx.fillStyle = 'rgba(28,119,116,0.12)';
-  ctx.fill();
-
-  const hits = [];
-  for (const well of state.wells) {
-    const sx = cx + (well.x / 16.5) * Rmax;
-    const sy = cy + (well.y / 16.5) * Rmax;
-    drawWellGlyph(ctx, sx, sy, well, 2.5, {
-      focused: well.id === state.focal.wellId,
-      obs: lens === 'aevum' && record ? record.visibleWells[well.id] : null,
-      mini: true,
+  const comps = state.focal.compartments.slice(0, 20);
+  if (!comps.length) return;
+  const severed = !state.focal.grid.barrierOpen;
+  const pos = new Array(comps.length);
+  if (severed) {
+    const west = [];
+    const east = [];
+    comps.forEach((c, i) => (state.focal.grid.west[c.cell] ? west : east).push(i));
+    west.forEach((ci, k) => {
+      const a = (k / Math.max(1, west.length)) * Math.PI * 2;
+      pos[ci] = [rCx - rad * 0.56 + Math.cos(a) * rad * 0.36, cy + Math.sin(a) * rad * 0.36];
     });
-    hits.push({ id: well.id, x: sx, y: sy });
+    east.forEach((ci, k) => {
+      const a = (k / Math.max(1, east.length)) * Math.PI * 2;
+      pos[ci] = [rCx + rad * 0.56 + Math.cos(a) * rad * 0.36, cy + Math.sin(a) * rad * 0.36];
+    });
+    ctx.strokeStyle = '#f06e5c88';
+    ctx.setLineDash([6, 4]);
+    ctx.beginPath(); ctx.moveTo(rCx, cy - rad); ctx.lineTo(rCx, cy + rad); ctx.stroke();
+    ctx.setLineDash([]);
+  } else {
+    comps.forEach((c, i) => {
+      const a = (i / comps.length) * Math.PI * 2;
+      pos[i] = [rCx + Math.cos(a) * rad * 0.9, cy + Math.sin(a) * rad * 0.9];
+    });
   }
-  return hits;
+  for (let i = 0; i < comps.length; i++) {
+    ctx.beginPath();
+    ctx.arc(pos[i][0], pos[i][1], 7, 0, Math.PI * 2);
+    ctx.fillStyle = comps[i].coop ? '#7ee3cb' : '#f06e5c';
+    ctx.fill();
+  }
 }
 
-// Render crisp Bret Victor Ladder SVG comparing active branch vs paired fork.
-function renderLadder(svg, history, otherHistory, metricKey, currentTick, onPick) {
-  const W = 640;
-  const H = 76;
-  const allPts = history.concat(otherHistory || []);
-  if (!allPts.length) {
-    svg.innerHTML = '';
-    return;
-  }
-  const maxTick = Math.max(10, ...allPts.map((p) => p.tick));
-  const minTick = Math.min(...allPts.map((p) => p.tick));
-  const spanTick = Math.max(1, maxTick - minTick);
-
-  const vals = allPts.map((p) => Number(p[metricKey]) || 0);
+function renderLadder(svg, history, otherHistory, metricKey, onPick) {
+  if (!svg) return;
+  const W = 320;
+  const H = 74;
+  const all = history.concat(otherHistory || []);
+  if (!all.length) { svg.innerHTML = ''; return; }
+  const tMin = Math.min(...all.map((p) => p.tick));
+  const tMax = Math.max(tMin + 10, ...all.map((p) => p.tick));
+  const vals = all.map((p) => Number(p[metricKey]) || 0);
   let yMin = Math.min(0, ...vals);
   let yMax = Math.max(...vals);
   if (metricKey === 'maxTier') { yMin = 0; yMax = 6; }
   if (metricKey === 'coopFrac') { yMin = 0; yMax = 1; }
   if (yMax - yMin < 0.05) yMax = yMin + 1;
-
-  const px = (t) => 38 + ((t - minTick) / spanTick) * (W - 48);
-  const py = (v) => H - 15 - ((v - yMin) / (yMax - yMin)) * (H - 25);
+  const px = (t) => 28 + ((t - tMin) / (tMax - tMin)) * (W - 36);
+  const py = (v) => H - 14 - ((v - yMin) / (yMax - yMin)) * (H - 22);
   const pathOf = (arr) => arr.map((p, i) => `${i ? 'L' : 'M'}${px(p.tick).toFixed(1)},${py(Number(p[metricKey]) || 0).toFixed(1)}`).join(' ');
-
-  let html = `<line x1="38" y1="${H - 15}" x2="${W - 10}" y2="${H - 15}" stroke="#cfc6b6" stroke-width="1"/>`;
-  html += `<line x1="38" y1="10" x2="${W - 10}" y2="10" stroke="#e2dbd0" stroke-width="0.8" stroke-dasharray="3 3"/>`;
-  html += `<text x="34" y="14" text-anchor="end" font-family="Consolas,monospace" font-size="9" fill="#5d736c">${yMax.toFixed(yMax <= 1 ? 2 : 0)}</text>`;
-  html += `<text x="34" y="${H - 12}" text-anchor="end" font-family="Consolas,monospace" font-size="9" fill="#5d736c">${yMin.toFixed(yMin < 0 ? 2 : 0)}</text>`;
-  html += `<text x="38" y="${H - 3}" font-family="Consolas,monospace" font-size="8.5" fill="#5d736c">t=${minTick}</text>`;
-  html += `<text x="${W - 10}" y="${H - 3}" text-anchor="end" font-family="Consolas,monospace" font-size="8.5" fill="#5d736c">t=${maxTick}</text>`;
-
+  let html = `<line x1="28" y1="${H - 14}" x2="${W - 8}" y2="${H - 14}" stroke="#ffffff22"/>`;
   if (otherHistory && otherHistory.length > 1) {
-    html += `<path d="${pathOf(otherHistory)}" fill="none" stroke="#b56822" stroke-width="1.6" stroke-dasharray="4 3"/>`;
+    html += `<path d="${pathOf(otherHistory)}" fill="none" stroke="#ffcf72" stroke-width="1.6" stroke-dasharray="4 3"/>`;
   }
   if (history.length > 1) {
-    html += `<path d="${pathOf(history)}" fill="none" stroke="#142b24" stroke-width="2"/>`;
+    html += `<path d="${pathOf(history)}" fill="none" stroke="#7ee3cb" stroke-width="2"/>`;
   }
-  const last = history.at(-1);
-  if (last) {
-    html += `<circle cx="${px(last.tick)}" cy="${py(Number(last[metricKey]) || 0)}" r="3.2" fill="#142b24"/>`;
-  }
-  if (currentTick !== null) {
-    const cx = px(currentTick);
-    html += `<line x1="${cx}" y1="6" x2="${cx}" y2="${H - 15}" stroke="#1c7774" stroke-width="1" stroke-dasharray="2 2"/>`;
-  }
+  html += `<text x="24" y="13" text-anchor="end" font-family="Consolas,monospace" font-size="8.5" fill="#9eb5bc">${yMax.toFixed(yMax <= 1 ? 2 : 0)}</text>`;
+  html += `<text x="24" y="${H - 11}" text-anchor="end" font-family="Consolas,monospace" font-size="8.5" fill="#9eb5bc">${yMin.toFixed(yMin < 0 ? 2 : 0)}</text>`;
+  html += `<text x="28" y="${H - 3}" font-family="Consolas,monospace" font-size="8" fill="#9eb5bc">t=${tMin}</text>`;
+  html += `<text x="${W - 8}" y="${H - 3}" text-anchor="end" font-family="Consolas,monospace" font-size="8" fill="#9eb5bc">t=${tMax}</text>`;
   svg.innerHTML = html;
   svg.onclick = (e) => {
-    const rect = svg.getBoundingClientRect();
-    const x = ((e.clientX - rect.left) / rect.width) * W;
-    const t = Math.round(minTick + clamp((x - 38) / (W - 48)) * spanTick);
-    onPick(t);
+    const r = svg.getBoundingClientRect();
+    const x = ((e.clientX - r.left) / r.width) * W;
+    onPick(Math.round(tMin + clamp((x - 28) / (W - 36)) * (tMax - tMin)));
   };
 }
