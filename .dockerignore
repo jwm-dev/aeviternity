@@ -1,0 +1,8 @@
+**
+!package.json
+!package-lock.json
+!app/
+!app/*.js
+!app/web/
+!app/web/*.js
+!app/web/index.html
