@@ -27,7 +27,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: engine
-          image: aeviternity:1.0.1
+          image: aeviternity:2.0.0
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

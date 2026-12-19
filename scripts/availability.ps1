@@ -9,7 +9,7 @@ kubectl -n aeviternity get pods -l app=aeviternity
 $job = Start-Job -ArgumentList $victim -ScriptBlock {
     param($pod)
     Start-Sleep -Seconds 2
-    Get-Date -Format "HH:mm:ss 'UTC - deleting replica'" -AsUTC
+    [DateTime]::UtcNow.ToString("HH:mm:ss 'UTC - deleting replica'")
     kubectl --context kind-aevum -n aeviternity delete pod $pod --wait=false
     if ($LASTEXITCODE) { throw 'Pod deletion failed' }
     Start-Sleep -Seconds 2
