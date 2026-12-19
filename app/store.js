@@ -277,17 +277,28 @@ async function enqueueCommand(db, branch, payload) {
   return { receipt };
 }
 
-async function forkBranch(db, { fromBranch = 'main', tick = null, kind = null, params = null, seed = null } = {}) {
+async function forkBranch(db, { fromBranch = 'main', tick = null, kind = null, params = null, seed = null, rewind = false } = {}) {
   if (!VALID_BRANCH.has(fromBranch)) return { error: 'Unknown source branch', status: 400 };
   const srcKeys = branchKeys(fromBranch);
   let raw = null;
   if (Number.isInteger(tick)) {
     raw = await db.hget(srcKeys[8], String(tick));
+    if (!raw && rewind) {
+      const keys = (await db.hkeys(srcKeys[8])).map(Number).filter((n) => Number.isInteger(n) && n <= tick).sort((a, b) => a - b);
+      if (keys.length) raw = await db.hget(srcKeys[8], String(keys[keys.length - 1]));
+    }
   }
-  if (!raw) raw = await db.get(srcKeys[1]);
+  const currentRaw = await db.get(srcKeys[1]);
+  if (!raw) raw = currentRaw;
   if (!raw) return { error: 'Source branch not initialized', status: 404 };
 
-  const state = JSON.parse(raw);
+  const srcState = JSON.parse(currentRaw || raw);
+  let state = JSON.parse(raw);
+  if (rewind && Number.isInteger(tick) && tick >= 0 && state.tick > tick) {
+    const replay = createState(srcState.seed, srcState.params, 'fork');
+    if (tick > 0) runTicks(replay, Math.min(200, tick));
+    state = replay;
+  }
   const forkState = seed
     ? createState(seed, state.params, 'fork')
     : { ...state, branch: 'fork', parent: { branch: fromBranch, tick: state.tick, kind } };

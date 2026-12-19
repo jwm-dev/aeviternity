@@ -6,13 +6,13 @@
     <title>Aeviternity</title>
     <style>
       :root {
-        --fg: #fff7e2;
-        --fg-dim: #dbe7e4b8;
-        --glass: #0d1d298a;
-        --glass-hi: #142a38b8;
-        --line: #d7e7e22e;
+        --fg: #fff7e3;
+        --fg-dim: #dbe8e4bd;
+        --glass: #0c1b2699;
+        --glass-hi: #142c3bcc;
+        --line: #d9e9e330;
         --gold: #ffcf72;
-        --mint: #7ee3cb;
+        --teal: #7ee3cb;
         --coral: #f06e5c;
         --sans: 'Segoe UI', system-ui, -apple-system, sans-serif;
         --mono: 'Cascadia Mono', ui-monospace, Consolas, monospace;
@@ -24,9 +24,9 @@
         width: 100%;
         height: 100%;
         overflow: hidden;
-        background: #0d1b2a;
+        background: #060d18;
         color: var(--fg);
-        font: 13.5px/1.45 var(--sans);
+        font: 14px/1.45 var(--sans);
         -webkit-font-smoothing: antialiased;
         user-select: none;
       }
@@ -38,19 +38,16 @@
         display: block;
         image-rendering: pixelated;
         image-rendering: crisp-edges;
-        cursor: grab;
+        cursor: default;
         touch-action: none;
       }
       canvas#stage.dragging { cursor: grabbing; }
       canvas#stage.pointing { cursor: pointer; }
+      canvas#stage.targeting { cursor: crosshair; }
 
-      /* Minimal floating corner chrome — leaves ~95% of the viewport pure living art */
-      .hud {
-        position: fixed;
-        z-index: 10;
-        pointer-events: none;
-      }
-      .hud > *, .pill, .chip { pointer-events: auto; }
+      /* Minimal floating chrome — zero sidebars, zero drawers, zero tables */
+      .hud { position: fixed; z-index: 10; pointer-events: none; }
+      .hud > *, .pill { pointer-events: auto; }
 
       #hud-tl {
         top: 16px;
@@ -58,10 +55,11 @@
         display: flex;
         align-items: center;
         gap: 10px;
-        text-shadow: 0 2px 10px #061018cc, 0 1px 2px #00000099;
+        text-shadow: 0 2px 12px #050f18dd, 0 1px 2px #000000aa;
       }
-      #hud-tl svg { width: 24px; height: 24px; flex: none; filter: drop-shadow(0 1px 4px #0008); }
+      #hud-tl svg { width: 22px; height: 22px; flex: none; filter: drop-shadow(0 1px 4px #0008); }
       .title-stack { display: flex; flex-direction: column; gap: 1px; }
+      .title-row { display: flex; align-items: center; gap: 7px; }
       #title-name {
         font: 700 13px/1 var(--mono);
         letter-spacing: 0.14em;
@@ -73,19 +71,15 @@
         color: var(--fg-dim);
         font-variant-numeric: tabular-nums;
       }
-      #btn-back {
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        padding: 5px 10px;
-        font: 600 11.5px/1 var(--mono);
-        border-radius: 999px;
-        background: var(--glass);
-        border: 1px solid var(--line);
-        color: var(--fg);
-        backdrop-filter: blur(8px);
+      .dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--teal);
+        box-shadow: 0 0 7px var(--teal);
+        flex: none;
       }
-      #btn-back:hover { background: var(--glass-hi); border-color: #fff5; }
+      .dot.down { background: var(--coral); box-shadow: 0 0 7px var(--coral); }
 
       #hud-tr {
         top: 16px;
@@ -97,6 +91,7 @@
       .pill {
         display: inline-flex;
         align-items: center;
+        justify-content: center;
         gap: 6px;
         height: 32px;
         padding: 0 12px;
@@ -107,220 +102,281 @@
         font: 600 11.5px/1 var(--mono);
         cursor: pointer;
         backdrop-filter: blur(8px);
-        transition: background 120ms, border-color 120ms, transform 100ms;
+        transition: background 140ms, border-color 140ms;
       }
       .pill:hover { background: var(--glass-hi); border-color: #fff5; }
       .pill.active { background: #fff5dc; color: #10242c; border-color: #fff5dc; }
-      .pill svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.9; }
-      .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--mint); box-shadow: 0 0 8px var(--mint); }
-      .dot.down { background: var(--coral); box-shadow: 0 0 8px var(--coral); }
+      .pill.icon { width: 32px; padding: 0; }
+      .pill svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.9; }
 
-      /* Bottom-center whisper-thin floating transport capsule */
-      #hud-bc {
-        bottom: 18px;
+      /* Centerpiece: one single evocative narrative line + Era Timeline capsule */
+      #timeline-wrap {
+        position: fixed;
         left: 50%;
+        bottom: 18px;
         transform: translateX(-50%);
-        display: inline-flex;
+        width: min(760px, calc(100vw - 28px));
+        z-index: 10;
+        display: flex;
+        flex-direction: column;
         align-items: center;
-        gap: 4px;
-        padding: 5px;
+        gap: 8px;
+        pointer-events: none;
+      }
+      #story-line {
+        pointer-events: none;
+        text-align: center;
+        max-width: 640px;
+        padding: 3px 12px;
+        font: 500 13.5px/1.35 var(--sans);
+        color: #fff8e8;
+        text-shadow: 0 2px 14px #040d15f2, 0 1px 4px #040d15cc;
+        letter-spacing: 0.01em;
+      }
+      #timeline-bar {
+        pointer-events: auto;
+        width: 100%;
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        padding: 8px 12px 8px 8px;
         border-radius: 999px;
         background: var(--glass);
         border: 1px solid var(--line);
-        backdrop-filter: blur(10px);
-        box-shadow: 0 8px 28px #040d1555;
+        backdrop-filter: blur(12px);
+        box-shadow: 0 10px 34px #030a1266;
       }
-      #hud-bc button {
-        height: 30px;
-        min-width: 32px;
-        padding: 0 10px;
+      #btn-play {
+        width: 34px;
+        height: 34px;
+        flex: none;
         border: 0;
-        border-radius: 999px;
+        border-radius: 50%;
+        background: var(--gold);
+        color: #16232b;
+        font: 700 12px/1 var(--sans);
+        cursor: pointer;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        transition: transform 110ms, background 120ms;
+      }
+      #btn-play:hover { background: #ffe29f; transform: scale(1.04); }
+
+      #era-track {
+        position: relative;
+        flex: 1;
+        height: 38px;
+        display: flex;
+        align-items: center;
+        cursor: pointer;
+      }
+      .rail {
+        position: absolute;
+        left: 18px;
+        right: 18px;
+        top: 13px;
+        height: 2px;
+        background: #ffffff2a;
+        border-radius: 2px;
+      }
+      #rail-fill {
+        position: absolute;
+        left: 18px;
+        top: 13px;
+        height: 2px;
+        width: 0;
+        background: linear-gradient(90deg, #f3a954, #ffe192);
+        box-shadow: 0 0 8px #ffcf7288;
+        border-radius: 2px;
+        transition: width 320ms ease;
+      }
+      #rail-fork {
+        position: absolute;
+        left: 18px;
+        top: 17px;
+        height: 1.5px;
+        width: 0;
+        background: var(--teal);
+        opacity: 0.78;
+        border-radius: 2px;
+        pointer-events: none;
+      }
+      .eras {
+        position: relative;
+        width: 100%;
+        height: 38px;
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-start;
+        z-index: 2;
+      }
+      .era {
+        width: 36px;
+        height: 38px;
         background: transparent;
-        color: var(--fg);
-        font: 600 11.5px/1 var(--mono);
+        border: 0;
+        padding: 10px 0 0;
+        margin: 0;
+        cursor: pointer;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 6px;
+        color: #dbe8e47a;
+        font: 600 9.5px/1 var(--mono);
+        letter-spacing: 0.04em;
+        transition: color 140ms;
+      }
+      .era i {
+        display: block;
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        flex: none;
+        background: #172b38;
+        border: 1.5px solid #ffffff45;
+        transition: transform 140ms, background 140ms, border-color 140ms, box-shadow 140ms;
+      }
+      .era.reached { color: #e8f0edcc; }
+      .era.reached i { background: #f3c168; border-color: #fff3cf; }
+      .era.current { color: #fff8df; }
+      .era.current i {
+        transform: scale(1.38);
+        background: #fff7dc;
+        border-color: var(--gold);
+        box-shadow: 0 0 12px #ffcf72dd;
+      }
+      .era:hover { color: #fff9e6; }
+      .era:hover i { transform: scale(1.28); border-color: #fff; }
+
+      #btn-reset {
+        width: 30px;
+        height: 30px;
+        flex: none;
+        border: 0;
+        border-radius: 50%;
+        background: transparent;
+        color: var(--fg-dim);
+        font: 600 15px/1 var(--sans);
         cursor: pointer;
         display: inline-flex;
         align-items: center;
         justify-content: center;
       }
-      #hud-bc button:hover { background: #ffffff1f; }
-      #hud-bc button.play {
-        background: var(--gold);
-        color: #16232b;
-        padding: 0 14px;
-      }
-      #hud-bc button.play:hover { background: #ffe09a; }
+      #btn-reset:hover { background: #ffffff1f; color: var(--fg); }
 
-      /* Tiny floating observer quiz card (only when Observer lens is toggled on) */
-      #bet-card {
+      /* Tiny cursor-anchored context menu (right-click anywhere) */
+      #ctx-menu {
         position: fixed;
-        right: 18px;
-        top: 58px;
-        width: 264px;
-        z-index: 11;
-        background: #0e1e2cd6;
-        border: 1px solid #ffcf7255;
-        border-radius: 12px;
-        padding: 12px 14px;
-        backdrop-filter: blur(10px);
-        box-shadow: 0 10px 30px #0006;
-      }
-      #bet-card h4 { margin: 0 0 6px; font: 700 10.5px/1 var(--mono); text-transform: uppercase; letter-spacing: 0.1em; color: var(--gold); }
-      #bet-card p { margin: 4px 0 8px; font-size: 12px; color: #e2ecef; line-height: 1.4; }
-      #bet-card .row { display: flex; gap: 5px; }
-      #bet-card button {
-        flex: 1;
-        padding: 5px 6px;
-        font: 600 11px/1 var(--mono);
-        border-radius: 6px;
-        border: 1px solid var(--line);
-        background: #ffffff12;
-        color: var(--fg);
-        cursor: pointer;
-      }
-      #bet-card button:hover { background: #ffffff28; }
-
-      /* Collapsed-by-default Lab overlay drawer (holds sliders, plots, study, K8s ops, CSV, Model) */
-      #lab-drawer {
-        position: fixed;
-        top: 58px;
-        right: 18px;
-        bottom: 70px;
-        width: min(352px, calc(100vw - 36px));
-        z-index: 15;
-        background: #0c1b27e8;
-        border: 1px solid var(--line);
-        border-radius: 14px;
-        padding: 14px;
-        overflow-y: auto;
+        z-index: 30;
+        min-width: 196px;
+        padding: 5px;
+        border-radius: 11px;
+        background: #0c1c28ed;
+        border: 1px solid #d9e9e33d;
         backdrop-filter: blur(14px);
-        box-shadow: 0 18px 50px #0000007a;
-        user-select: text;
+        box-shadow: 0 14px 38px #02080ea8;
         display: flex;
         flex-direction: column;
-        gap: 10px;
+        gap: 2px;
       }
-      #lab-drawer[hidden] { display: none; }
-      .lab-tabs { display: flex; gap: 4px; background: #07121b; padding: 3px; border-radius: 8px; border: 1px solid var(--line); }
-      .lab-tabs button {
-        flex: 1;
-        padding: 5px 6px;
-        font: 600 11px/1 var(--mono);
-        border: 0;
-        border-radius: 6px;
-        background: transparent;
-        color: var(--fg-dim);
-        cursor: pointer;
-      }
-      .lab-tabs button.active { background: #214050; color: var(--fg); }
-      .grp {
-        border: 1px solid var(--line);
-        border-radius: 9px;
-        padding: 9px 10px;
-        background: #10243380;
-      }
-      .grp-hd {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
+      #ctx-menu .ctx-head {
+        padding: 5px 10px 4px;
         font: 700 10px/1.2 var(--mono);
-        text-transform: uppercase;
         letter-spacing: 0.09em;
+        text-transform: uppercase;
         color: var(--gold);
-        margin-bottom: 6px;
       }
-      .grp-hd span.tag {
-        color: var(--mint);
-        background: #7ee3cb1c;
-        padding: 2px 6px;
-        border-radius: 4px;
-      }
-      .ctrl { margin-top: 6px; }
-      .ctrl-row { display: flex; justify-content: space-between; font: 11px/1.2 var(--mono); color: #cbdce0; }
-      .ctrl-row b { color: #fff6dc; }
-      input[type='range'] { width: 100%; height: 15px; accent-color: var(--mint); margin: 2px 0 0; cursor: pointer; }
-      .bar { height: 5px; background: #ffffff1a; border-radius: 3px; overflow: hidden; margin: 4px 0 2px; position: relative; }
-      .bar > i { display: block; height: 100%; background: var(--mint); }
-      .bar > i.bad { background: var(--coral); }
-      .bar > em { position: absolute; left: 50%; top: 0; bottom: 0; width: 2px; background: var(--gold); }
-      .btn-row { display: flex; gap: 6px; margin-top: 7px; flex-wrap: wrap; }
-      .btn-row button, .d-btn {
-        flex: 1;
-        min-width: 92px;
-        padding: 6px 8px;
-        border-radius: 6px;
-        border: 1px solid var(--line);
-        background: #1a3444;
-        color: var(--fg);
-        font: 600 11px/1.2 var(--mono);
+      #ctx-menu button {
+        text-align: left;
+        background: transparent;
+        border: 0;
+        border-radius: 7px;
+        padding: 7px 10px;
+        color: #f3f7f4;
+        font: 500 12.5px/1.2 var(--sans);
         cursor: pointer;
       }
-      .btn-row button:hover, .d-btn:hover { background: #26485b; }
-      .btn-row button.warn { background: #4a2323; border-color: #f06e5c66; color: #ffd4ce; }
-      .btn-row button.active { background: var(--gold); color: #16232b; border-color: var(--gold); }
-      .kv-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px 8px; font-family: var(--mono); }
-      .kv label { display: block; font-size: 9.5px; color: var(--fg-dim); text-transform: uppercase; }
-      .kv span { font-size: 13px; color: #fff6dc; font-weight: 600; }
-      #ladder { width: 100%; height: 74px; display: block; background: #07131c; border: 1px solid var(--line); border-radius: 6px; cursor: pointer; margin-top: 6px; }
-      #net-mini { width: 100%; height: 158px; display: block; background: #08151f; border: 1px solid var(--line); border-radius: 6px; }
-      .m-tabs { display: flex; gap: 3px; flex-wrap: wrap; margin-top: 4px; }
-      .m-tabs button { padding: 2px 6px; border: 1px solid var(--line); background: transparent; color: var(--fg-dim); border-radius: 4px; font: 600 9.5px/1.2 var(--mono); cursor: pointer; }
-      .m-tabs button.active { background: var(--mint); color: #0c2226; border-color: var(--mint); }
-      .small-note { font-size: 11.5px; color: #bdd0d6; line-height: 1.45; margin: 4px 0; }
-      .tbl { width: 100%; border-collapse: collapse; font-size: 11px; margin-top: 4px; }
-      .tbl td, .tbl th { text-align: left; padding: 4px; border-bottom: 1px solid var(--line); vertical-align: top; }
-      .tbl th { font: 600 9.5px/1.2 var(--mono); color: var(--gold); text-transform: uppercase; }
+      #ctx-menu button:hover { background: #ffffff1f; color: #fff; }
+      #ctx-menu button.sep { border-top: 1px solid #ffffff1c; border-radius: 0 0 7px 7px; margin-top: 2px; padding-top: 8px; }
+
+      /* Tiny floating whisper card (left-click a creature, cottage, spire, or distant star) */
+      #whisper {
+        position: fixed;
+        z-index: 20;
+        max-width: 248px;
+        padding: 9px 12px;
+        border-radius: 10px;
+        background: #0d1f2de8;
+        border: 1px solid #ffcf724d;
+        backdrop-filter: blur(10px);
+        box-shadow: 0 10px 28px #02080e88;
+      }
+      #whisper strong {
+        display: block;
+        font: 700 11px/1.2 var(--mono);
+        letter-spacing: 0.07em;
+        text-transform: uppercase;
+        color: var(--gold);
+        margin-bottom: 3px;
+      }
+      #whisper p {
+        margin: 0;
+        font: 400 12px/1.38 var(--sans);
+        color: #e6efec;
+      }
+      #whisper .w-btns {
+        display: flex;
+        gap: 5px;
+        margin-top: 7px;
+      }
+      #whisper .w-btns button {
+        flex: 1;
+        padding: 4px 6px;
+        border-radius: 6px;
+        border: 1px solid var(--line);
+        background: #ffffff14;
+        color: var(--fg);
+        font: 600 11px/1.1 var(--mono);
+        cursor: pointer;
+      }
+      #whisper .w-btns button:hover { background: #ffffff2a; }
 
       #hover-tip {
         position: fixed;
-        z-index: 12;
+        z-index: 15;
         pointer-events: none;
         padding: 4px 9px;
         border-radius: 6px;
-        background: #0a1721dc;
+        background: #091620dc;
         border: 1px solid var(--line);
-        font: 600 11px/1.3 var(--mono);
+        font: 600 11px/1.25 var(--mono);
         color: #fff6dc;
         white-space: nowrap;
         backdrop-filter: blur(6px);
       }
-      #toast {
-        position: fixed;
-        bottom: 66px;
-        left: 50%;
-        transform: translateX(-50%);
-        z-index: 13;
-        pointer-events: none;
-        padding: 5px 12px;
-        border-radius: 999px;
-        background: #0c1d28d8;
-        border: 1px solid #ffcf7255;
-        font: 600 11.5px/1.2 var(--mono);
-        color: #fff6dc;
-        backdrop-filter: blur(8px);
-      }
 
       @media (max-width: 720px) {
-        #hud-tl { top: 12px; left: 10px; gap: 6px; max-width: 54vw; }
-        #hud-tl svg { width: 20px; height: 20px; }
-        #title-name { font-size: 11px; letter-spacing: 0.08em; }
-        #title-meta { font-size: 10px; max-width: 158px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-        #btn-back { padding: 4px 8px; font-size: 10.5px; }
-        #hud-tr { top: 12px; right: 10px; gap: 4px; }
-        .pill { padding: 0 8px; height: 29px; font-size: 10px; }
-        .pill .opt { display: none; }
-        #hud-bc { bottom: 12px; }
-        #bet-card { left: 12px; right: 12px; width: auto; top: 52px; }
-        #lab-drawer { top: 50px; left: 12px; right: 12px; width: auto; bottom: 60px; }
+        #hud-tl { top: 12px; left: 12px; gap: 6px; }
+        #hud-tl svg { width: 19px; height: 19px; }
+        #title-name { font-size: 11px; letter-spacing: 0.1em; }
+        #title-meta { font-size: 10.5px; }
+        #hud-tr { top: 12px; right: 12px; gap: 5px; }
+        #timeline-wrap { bottom: 12px; width: calc(100vw - 16px); gap: 6px; }
+        #story-line { font-size: 12px; }
+        #timeline-bar { gap: 8px; padding: 6px 8px 6px 6px; }
+        #btn-play { width: 30px; height: 30px; }
+        .era span { font-size: 8px; letter-spacing: 0; }
+        .era:nth-child(even) span { display: none; }
       }
     </style>
   </head>
   <body>
-    <canvas id="stage" aria-label="Aeviternity living pixel-art simulation"></canvas>
+    <canvas id="stage" aria-label="Aeviternity living pixel-art cosmos and worlds"></canvas>
 
     <div id="hud-tl" class="hud">
-      <button id="btn-back" hidden>← Sky</button>
+      <button id="btn-back" class="pill" hidden>← Sky</button>
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <rect x="10" y="1" width="4" height="5" fill="#ffcf72" />
         <rect x="10" y="18" width="4" height="5" fill="#ffcf72" />
@@ -330,48 +386,38 @@
         <rect x="9" y="9" width="6" height="6" fill="#fff5cf" />
       </svg>
       <div class="title-stack">
-        <span id="title-name">Aeviternity</span>
-        <span id="title-meta">3 min · Expansion</span>
+        <div class="title-row">
+          <span id="title-name">Aeviternity</span>
+          <span class="dot" id="conn-dot" title="Connected"></span>
+        </div>
+        <span id="title-meta">3 min · Genesis</span>
       </div>
     </div>
 
     <div id="hud-tr" class="hud">
-      <button id="btn-branch" class="pill" hidden>Main</button>
-      <button id="btn-lens" class="pill" title="Toggle Observer (Aevum) fog lens">
+      <button id="btn-branch" class="pill" hidden title="Switch between Main and Fork timelines">Main</button>
+      <button id="btn-lens" class="pill icon" title="Toggle Finite View (horizon &amp; fossil loss)">
         <svg viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
-        <span class="opt">Lens</span>
-      </button>
-      <button id="btn-fork" class="pill" title="Fork current state">
-        <svg viewBox="0 0 24 24"><circle cx="6" cy="5" r="2.2"/><circle cx="18" cy="5" r="2.2"/><circle cx="12" cy="19" r="2.2"/><path d="M6 7.2v3.3c0 3 6 3 6 6.3M18 7.2v3.3c0 3-6 3-6 6.3"/></svg>
-        <span class="opt">Fork</span>
-      </button>
-      <button id="btn-lab" class="pill" title="Open Lab drawer (controls, graphs, ops)">
-        <span class="dot" id="conn-dot"></span>Lab
       </button>
     </div>
 
-    <div id="bet-card" hidden></div>
-
-    <div id="lab-drawer" hidden>
-      <div class="lab-tabs">
-        <button data-ltab="controls" class="active">Controls</button>
-        <button data-ltab="graphs">Graphs</button>
-        <button data-ltab="ops">Cluster</button>
-        <button data-ltab="model">Model</button>
+    <div id="timeline-wrap">
+      <div id="story-line">Too hot for light to travel. Matter is a bright, even sea.</div>
+      <div id="timeline-bar">
+        <button id="btn-play" aria-label="Pause">Ⅱ</button>
+        <div id="era-track" aria-label="Cosmic timeline">
+          <div class="rail"></div>
+          <div id="rail-fill"></div>
+          <div id="rail-fork"></div>
+          <div class="eras" id="era-list"></div>
+        </div>
+        <button id="btn-reset" title="Restart at Genesis">↺</button>
       </div>
-      <div id="lab-body"></div>
     </div>
 
-    <div id="hud-bc" class="hud">
-      <button id="btn-play" class="play" aria-label="Pause">Ⅱ</button>
-      <button id="btn-step" title="Step one tick">Step</button>
-      <button id="btn-speed" title="Simulation speed">1×</button>
-      <button id="btn-ff" title="Fast-forward 35 ticks">≫</button>
-      <button id="btn-reset" title="Reset to t = 0">↺</button>
-    </div>
-
+    <div id="ctx-menu" hidden></div>
+    <div id="whisper" hidden></div>
     <div id="hover-tip" hidden></div>
-    <div id="toast" hidden></div>
 
     <script>
       /*CODE*/

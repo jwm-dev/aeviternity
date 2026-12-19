@@ -563,9 +563,9 @@ function renderPixelGalaxy(canvas, state, record, cam, ui, nowSec) {
       pDot(sx, sy, '#a4c4d888');
     }
 
-    if (w.id === state.focal.wellId || w.id === ui.hoveredWell || w.id === ui.relayFrom) {
+    if (w.id === state.focal.wellId || w.id === ui.hoveredWell || w.id === ui.sendFrom) {
       const b = w.tier >= 5 ? 7 : 6;
-      const col = w.id === ui.relayFrom ? '#ffcf72' : '#fff5cf';
+      const col = w.id === ui.sendFrom ? '#ffcf72' : '#fff5cf';
       pBox(sx - b, sy - b, 2, 1, col); pBox(sx - b, sy - b, 1, 2, col);
       pBox(sx + b - 1, sy - b, 2, 1, col); pBox(sx + b, sy - b, 1, 2, col);
       pBox(sx - b, sy + b, 2, 1, col); pBox(sx - b, sy + b - 1, 1, 2, col);
@@ -573,8 +573,8 @@ function renderPixelGalaxy(canvas, state, record, cam, ui, nowSec) {
     }
   }
 
-  if (ui.dragRelayFrom !== null && ui.pointer) {
-    const src = state.wells[ui.dragRelayFrom];
+  if (ui.sendFrom !== null && ui.pointer) {
+    const src = state.wells[ui.sendFrom];
     if (src) {
       const [ax, ay] = toPx(src.x, src.y);
       const bx = (ui.pointer.x / vw) * targetW;
@@ -727,6 +727,8 @@ function renderPixelIsland(canvas, state, cam, ui, nowSec) {
   const proj = (ix, iy, z) => [cx + (ix - iy) * stepX, cy + (ix + iy) * stepY - Math.max(0, z) * hScale];
   const props = []; // Depth-sorted trees, cottages, boulders, spire, and creatures!
   const seamMid = [];
+  const hits = [];
+  const toScreen = (px, py) => [(px / targetW) * vw, (py / targetH) * vh];
 
   for (let d = 0; d < M * 2 - 1; d++) {
     for (let ix = 0; ix < M; ix++) {
@@ -801,6 +803,8 @@ function renderPixelIsland(canvas, state, cam, ui, nowSec) {
       // Bioluminescent jade RAF pools in damp lowlands when chemistry closes!
       if (w.rafClosed && w.hasSolvent && !hot && !cold && z > 0.24 && z < 1.15 && moist > 0.48 && rand(ix, iy, w.id) > 0.72) {
         topC = Math.sin(nowSec * 3 + ix + iy) > 0 ? '#76ffe3' : '#2dc2b3';
+        const [tx, ty] = toScreen(px, py);
+        hits.push({ kind: 'pool', x: tx, y: ty, r: 16 });
       }
 
       // Draw soil/stone/snow cliff risers cleanly ONLY on exposed SW/SE faces BEFORE top diamond!
@@ -864,6 +868,8 @@ function renderPixelIsland(canvas, state, cam, ui, nowSec) {
         if (w.tier >= 5 && z > 0.8 && z < 2.1 && rand(ix, iy, w.id + 77) > 0.962) {
           const lit = w.knowledge >= 2;
           props.push({ y: py + 1, fn: () => drawCottage(px, py - 1, Math.floor(w.knowledge / 4), lit, nowSec + ix) });
+          const [cxS, cyS] = toScreen(px, py - 4);
+          hits.push({ kind: 'cottage', x: cxS, y: cyS, r: 18 });
         }
       } else if (cold && z > 0.65 && !isPass && rand(ix, iy, w.id + 33) > 0.92) {
         props.push({ y: py, fn: () => drawRock(px, py, 2 + (iy % 2), true) });
@@ -876,6 +882,8 @@ function renderPixelIsland(canvas, state, cam, ui, nowSec) {
     const sxI = 9;
     const syI = 9;
     const [sx, sy] = proj(sxI, syI, Math.max(0.5, Z[syI * M + sxI]));
+    const [spx, spy] = toScreen(sx, sy - 9);
+    hits.push({ kind: 'spire', x: spx, y: spy, r: 22 });
     props.push({
       y: sy + 2,
       fn: () => {
@@ -895,7 +903,6 @@ function renderPixelIsland(canvas, state, cam, ui, nowSec) {
   }
 
   // Place live cooperators/raiders STRICTLY on dry inland tiles (capped at 16 for clean readability!).
-  const hits = [];
   const visibleComps = state.focal.compartments.slice(0, 16);
   for (const c of visibleComps) {
     const gx = (c.cell % 8) / 7;
@@ -958,115 +965,4 @@ function renderPixelIsland(canvas, state, cam, ui, nowSec) {
   }
 
   return hits;
-}
-
-// ---------- Compact Lab Drawer Visualizations (Ladder SVG + RAF/Coop Mini-Canvas) ----------
-function renderMiniNetwork(canvas, state) {
-  if (!canvas) return;
-  const ctx = canvas.getContext('2d');
-  const W = (canvas.width = canvas.clientWidth * 2 || 620);
-  const H = (canvas.height = canvas.clientHeight * 2 || 316);
-  ctx.clearRect(0, 0, W, H);
-  const w = state.wells[state.focal.wellId];
-  const lCx = W * 0.27;
-  const rCx = W * 0.73;
-  const cy = H * 0.52;
-  const rad = Math.min(W * 0.19, H * 0.34);
-
-  const sp = [];
-  for (let s = 0; s < 8; s++) {
-    const a = -Math.PI + (s / 8) * Math.PI * 2;
-    sp.push([lCx + Math.cos(a) * rad, cy + Math.sin(a) * rad]);
-  }
-  // Honest sync: only highlight reaction arcs when RAF is currently populated/closed.
-  const rxSet = new Set(w.rafSize > 0 ? w.rafReactions || [] : []);
-  for (const r of REACTIONS) {
-    const on = rxSet.has(r.id);
-    ctx.beginPath();
-    ctx.moveTo(sp[r.cat][0], sp[r.cat][1]);
-    ctx.quadraticCurveTo(lCx, cy, sp[r.out][0], sp[r.out][1]);
-    ctx.strokeStyle = on ? '#7ee3cb' : '#ffffff22';
-    ctx.lineWidth = on ? 2.4 : 1;
-    ctx.stroke();
-  }
-  for (let s = 0; s < 8; s++) {
-    ctx.beginPath();
-    ctx.arc(sp[s][0], sp[s][1], s < 2 ? 9 : 11, 0, Math.PI * 2);
-    ctx.fillStyle = s < 2 ? '#ffcf72' : w.rafSize > 0 && (w.rafSpecies || []).includes(s) ? '#1f7a76' : '#1d313d';
-    ctx.fill();
-  }
-  ctx.fillStyle = '#dbe7e4';
-  ctx.font = 'bold 18px Consolas,monospace';
-  ctx.textAlign = 'center';
-  ctx.fillText(`RAF ${w.rafSize} rx`, lCx, 28);
-  ctx.fillText(state.focal.grid.barrierOpen ? `Coop N=${w.pop}` : `Split N_eff=${w.Neff}`, rCx, 28);
-
-  const comps = state.focal.compartments.slice(0, 20);
-  if (!comps.length) return;
-  const severed = !state.focal.grid.barrierOpen;
-  const pos = new Array(comps.length);
-  if (severed) {
-    const west = [];
-    const east = [];
-    comps.forEach((c, i) => (state.focal.grid.west[c.cell] ? west : east).push(i));
-    west.forEach((ci, k) => {
-      const a = (k / Math.max(1, west.length)) * Math.PI * 2;
-      pos[ci] = [rCx - rad * 0.56 + Math.cos(a) * rad * 0.36, cy + Math.sin(a) * rad * 0.36];
-    });
-    east.forEach((ci, k) => {
-      const a = (k / Math.max(1, east.length)) * Math.PI * 2;
-      pos[ci] = [rCx + rad * 0.56 + Math.cos(a) * rad * 0.36, cy + Math.sin(a) * rad * 0.36];
-    });
-    ctx.strokeStyle = '#f06e5c88';
-    ctx.setLineDash([6, 4]);
-    ctx.beginPath(); ctx.moveTo(rCx, cy - rad); ctx.lineTo(rCx, cy + rad); ctx.stroke();
-    ctx.setLineDash([]);
-  } else {
-    comps.forEach((c, i) => {
-      const a = (i / comps.length) * Math.PI * 2;
-      pos[i] = [rCx + Math.cos(a) * rad * 0.9, cy + Math.sin(a) * rad * 0.9];
-    });
-  }
-  for (let i = 0; i < comps.length; i++) {
-    ctx.beginPath();
-    ctx.arc(pos[i][0], pos[i][1], 7, 0, Math.PI * 2);
-    ctx.fillStyle = comps[i].coop ? '#7ee3cb' : '#f06e5c';
-    ctx.fill();
-  }
-}
-
-function renderLadder(svg, history, otherHistory, metricKey, onPick) {
-  if (!svg) return;
-  const W = 320;
-  const H = 74;
-  const all = history.concat(otherHistory || []);
-  if (!all.length) { svg.innerHTML = ''; return; }
-  const tMin = Math.min(...all.map((p) => p.tick));
-  const tMax = Math.max(tMin + 10, ...all.map((p) => p.tick));
-  const vals = all.map((p) => Number(p[metricKey]) || 0);
-  let yMin = Math.min(0, ...vals);
-  let yMax = Math.max(...vals);
-  if (metricKey === 'maxTier') { yMin = 0; yMax = 6; }
-  if (metricKey === 'coopFrac') { yMin = 0; yMax = 1; }
-  if (yMax - yMin < 0.05) yMax = yMin + 1;
-  const px = (t) => 28 + ((t - tMin) / (tMax - tMin)) * (W - 36);
-  const py = (v) => H - 14 - ((v - yMin) / (yMax - yMin)) * (H - 22);
-  const pathOf = (arr) => arr.map((p, i) => `${i ? 'L' : 'M'}${px(p.tick).toFixed(1)},${py(Number(p[metricKey]) || 0).toFixed(1)}`).join(' ');
-  let html = `<line x1="28" y1="${H - 14}" x2="${W - 8}" y2="${H - 14}" stroke="#ffffff22"/>`;
-  if (otherHistory && otherHistory.length > 1) {
-    html += `<path d="${pathOf(otherHistory)}" fill="none" stroke="#ffcf72" stroke-width="1.6" stroke-dasharray="4 3"/>`;
-  }
-  if (history.length > 1) {
-    html += `<path d="${pathOf(history)}" fill="none" stroke="#7ee3cb" stroke-width="2"/>`;
-  }
-  html += `<text x="24" y="13" text-anchor="end" font-family="Consolas,monospace" font-size="8.5" fill="#9eb5bc">${yMax.toFixed(yMax <= 1 ? 2 : 0)}</text>`;
-  html += `<text x="24" y="${H - 11}" text-anchor="end" font-family="Consolas,monospace" font-size="8.5" fill="#9eb5bc">${yMin.toFixed(yMin < 0 ? 2 : 0)}</text>`;
-  html += `<text x="28" y="${H - 3}" font-family="Consolas,monospace" font-size="8" fill="#9eb5bc">t=${tMin}</text>`;
-  html += `<text x="${W - 8}" y="${H - 3}" text-anchor="end" font-family="Consolas,monospace" font-size="8" fill="#9eb5bc">t=${tMax}</text>`;
-  svg.innerHTML = html;
-  svg.onclick = (e) => {
-    const r = svg.getBoundingClientRect();
-    const x = ((e.clientX - r.left) / r.width) * W;
-    onPick(Math.round(tMin + clamp((x - 28) / (W - 36)) * (tMax - tMin)));
-  };
 }
