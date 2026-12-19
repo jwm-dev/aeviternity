@@ -5,19 +5,20 @@
 
 Aeviternity is a distributed multi-scale simulation that runs on Kubernetes and Redis. Instead of scrubbing through a fixed historical animation, the simulation begins at `t = 0` in a hot, uniform universe and advances across real dynamical thresholds—cosmic cooling, galactic metallicity enrichment and supernova sterilization, autocatalytic reaction closure, replication error thresholds, spatial cooperation, predictive control, cumulative culture, and light-cone-delayed interstellar percolation. Every regime is reversible, forkable into counterfactual branches, and observable either directly or through a biased **Aevum Record** lens.
 
-![Aeviternity full-bleed pixel-art spiral galaxy showing connected starfaring worlds](docs/observatory.png)
+![Aeviternity 3.0 — eight nested real-scale pixel-art dioramas from Genesis to Orbital Ring](docs/observatory.png)
 
 ## Architecture
 
-- **`app/kernel.js`** implements one deterministic JSON state (`aevum-kernel/2.0`, ~15–40 KB per checkpoint) using keyed hashing so paired forks share identical cosmic, supernova, and weather draws.
-- **`app/clock.js`** runs an adaptive cosmological step together with an Equation-Free multiscale loop: the focal star system steps as a spatial `8×8` watershed basin while the other 63 wells step coarsely, with periodic overlap validation printed as `Eq-Free drift`.
-- **`app/record.js`** filters live state into what a finite observer can detect—recombination fog, particle horizon, inverse-square technosignature decay, and Signor–Lipps preservation bias.
-- **`app/store.js` & `app/server.js`** separate two stateless HTTP API replicas from two lease-holding worker pods. Lua scripts fence every Redis commit by random lease token, retain immutable command receipts, store clickable checkpoints for historical forks, and drain a parallel `24×3` batch-study queue across workers.
-- **`app/web/`** renders a full-bleed sunlit pixel-art viewport (`image-rendering: pixelated`) driven by a horizontal **Era Timeline** (**Genesis → Stars → Oceans → Spark → Life → Tribes → Cities → Apex**) with one narrative line above the track and zero sidebars, drawers, tables, or sliders. Every interaction is a simple left-click or right-click directly on the canvas: left-click a star to visit its island, click an era notch to rewind/branch or advance through time, click the island pass to flood or bridge the fjord, click creatures/cottages/tidepools/spires for short notes, or right-click anywhere for a compact world menu.
+- **`app/story.js`** tracks one continuous physical causal ledger (`state.story`) across 8 distinct eras: cooling plasma ripples → collapsing cosmic-web filaments & supernova `Z` enrichment → accretion disk & comet water delivery → abyssal hydrothermal vents & protocells → stromatolite `O₂` poisoning methane haze into **Snowball Earth** → Carboniferous forests burying black **coal** seams & surviving asteroid winters → rotating 3D night-side energy grids burning stored coal → orbital rings launching ships across neighboring stars. Real failure branches (`snowball`, `greenhouse`, `impact`, `overshoot`) replace guaranteed marches to Apex.
+- **`app/kernel.js`** retains the deterministic `aevum-kernel/2.0` checkpoint (~25–45 KB JSON) with keyed hashing so forked branches share identical cosmic, weather, and supernova draws.
+- **`app/clock.js`** runs the adaptive cosmological clock alongside the Equation-Free multiscale loop and `stepStory(state)`.
+- **`app/record.js`** filters live state into **Finite View**—recombination fog, light-cone horizon, inverse-square attenuation, and Signor–Lipps fossil loss.
+- **`app/store.js` & `app/server.js`** separate two stateless HTTP API replicas from two lease-holding worker pods. Lua scripts fence every Redis commit by random lease token, retain immutable command receipts, rewind deterministically onto forked branches, and drain parallel `24×3` batch studies.
+- **`app/web/`** renders each era as its own full-bleed animated pixel-art diorama with zero sidebars, drawers, tables, or sliders. Only a minimal age caption, a single eye toggle for Finite View, one concrete story line, and the clickable **Genesis → Apex** Era Timeline appear; every action is a left-click or right-click directly on the scene.
 
-| Island (living world + pass bridge) | Right-click world menu | Finite View (horizon & fossil loss) |
+| Abyssal Vents (3.75 Gyr ago) | Carboniferous Coal Forests (211 Myr ago) | Night-Side Energy Grid (1794 CE) |
 |---|---|---|
-| ![Full-bleed sunlit pixel island view](docs/basin.png) | ![Compact right-click action menu over island](docs/network.png) | ![Finite view showing golden horizon and fossil glints](docs/aevum.png) |
+| ![Hydrothermal chimneys over molten magma](docs/basin.png) | ![Sunlit continent with black coal seam](docs/network.png) | ![Rotating 3D pixel globe with city lights](docs/aevum.png) |
 
 ## Prerequisites
 
@@ -68,21 +69,21 @@ The namespace enforces the `restricted` Pod Security standard. Only non-sensitiv
 
 ### 3. Pull the published image (or build locally)
 
-Pull the tested `2.2.0` release image from GitHub Container Registry (built and scanned in [run 50454938566](https://github.com/jwm-dev/aeviternity/actions/runs/50454938566)), tag it locally to match the manifests, and load it into Kind:
+Pull the tested `3.0.0` release image from GitHub Container Registry (built and scanned in [run 50456419310](https://github.com/jwm-dev/aeviternity/actions/runs/50456419310)), tag it locally to match the manifests, and load it into Kind:
 
 ```powershell
-$image = 'ghcr.io/jwm-dev/aeviternity:32cbd61175df5e3e0233a14f3e9793cdc39fc0f2'
+$image = 'ghcr.io/jwm-dev/aeviternity:91d8f4663abbb2636279344343ce1cf5cb9913a8'
 docker pull $image
-docker tag $image aeviternity:2.2.0
-kind load docker-image aeviternity:2.2.0 --name aevum
+docker tag $image aeviternity:3.0.0
+kind load docker-image aeviternity:3.0.0 --name aevum
 ```
 
 To build directly from source instead:
 
 ```powershell
-docker build --provenance=false --sbom=false -t aeviternity:2.2.0 .
-docker image ls aeviternity:2.2.0
-kind load docker-image aeviternity:2.2.0 --name aevum
+docker build --provenance=false --sbom=false -t aeviternity:3.0.0 .
+docker image ls aeviternity:3.0.0
+kind load docker-image aeviternity:3.0.0 --name aevum
 ```
 
 ### 4. Deploy and reach the application
@@ -98,11 +99,11 @@ kubectl -n aeviternity port-forward --address 127.0.0.1 svc/aeviternity 18787:80
 
 Expect two `aeviternity` API pods, two `engine` worker pods, one `redis` pod, and a `Bound` 1 GiB `redis-data` PVC. Leave the port-forward open and visit `http://127.0.0.1:18787/`. Health and status endpoints are `/healthz`, `/ready`, and `/api/status`.
 
-The simulation starts at `t = 0` (`Genesis`). Use the bottom **Era Timeline** to play, pause, restart (`↺`), or click any chapter (`Genesis` through `Apex`) to rewind/branch or advance forward through cosmic history. Left-click any star to visit its island, click the central island pass to flood or bridge the fjord, click creatures/cottages/tidepools/spires for short notes, or right-click anywhere for a compact world menu (*Send ship*, *Scramble seasons*, *Enrich tidepools*, *Test with storms*, *Branch timeline*, *Finite view*). Backend batch-study and telemetry endpoints (`/api/study`, `/api/csv`, `/api/status`) remain available over HTTP.
+The simulation starts at `t = 0` (`Genesis · 380 kyr`). Use the bottom **Era Timeline** to play, pause, restart (`↺`), or click any diorama (**Genesis → Stars → Disk → Vents → Oxygen → Life → Lights → Apex**) to jump forward or rewind onto a fresh branch. Left-click objects on screen for short notes or right-click anywhere for era-specific physical actions (*Stir ripples*, *Trigger supernova*, *Drop icy comets*, *Nudge orbit*, *Boost magma heat*, *Erupt volcano*, *Strike 10-km asteroid*, *Shift to solar*, *Burn coal reserve*, *Broadcast / radio-quiet*). Backend batch-study and telemetry endpoints (`/api/study`, `/api/csv`, `/api/status`) remain live over HTTP.
 
 ## Run Tests Locally
 
-All 11 unit, integration, and bundle checks run via Node's built-in test runner. Point `TEST_REDIS_ADDR` at a disposable Redis container so the fenced-lease, fork, receipt, and study-queue test runs without skipping:
+All 12 unit, integration, physical-coupling, and bundle checks run via Node's built-in test runner. Point `TEST_REDIS_ADDR` at a disposable Redis container so the fenced-lease, fork, receipt, and study-queue test runs without skipping:
 
 ```powershell
 npm.cmd ci --ignore-scripts
@@ -164,7 +165,7 @@ kubectl -n aeviternity exec observer -- curl -fsS http://aeviternity/api/status
 3. Scans `image.tar` with digest-pinned `aquasec/trivy:0.77.0` (`--exit-code 1 --severity CRITICAL`).
 4. On `main` pushes only, uploads the scanned archive as an artifact and passes it to a separate `publish` job (`packages: write`) that tags and pushes the exact scanned image to GHCR under the full Git SHA.
 
-[Pull request #1 run 50447066167](https://github.com/jwm-dev/aeviternity/actions/runs/50447066167) demonstrates the intentional test-gate failure (`expected 2, actual 1`), skipping image build, scanning, and publishing. [Run 50454938566](https://github.com/jwm-dev/aeviternity/actions/runs/50454938566) built, scanned, and published the `2.2.0` release.
+[Pull request #1 run 50447066167](https://github.com/jwm-dev/aeviternity/actions/runs/50447066167) demonstrates the intentional test-gate failure (`expected 2, actual 1`), skipping image build, scanning, and publishing. [Run 50456419310](https://github.com/jwm-dev/aeviternity/actions/runs/50456419310) built, scanned, and published the `3.0.0` release.
 
 ## Optional OpenTofu Bonus
 
