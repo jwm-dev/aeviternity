@@ -5,7 +5,7 @@
 
 Aeviternity is a distributed multi-scale simulation that runs on Kubernetes and Redis. Instead of scrubbing through a fixed historical animation, the simulation begins at `t = 0` in a hot, uniform universe and advances across real dynamical thresholds—cosmic cooling, galactic metallicity enrichment and supernova sterilization, autocatalytic reaction closure, replication error thresholds, spatial cooperation, predictive control, cumulative culture, and light-cone-delayed interstellar percolation. Every regime is reversible, forkable into counterfactual branches, and observable either directly or through a biased **Aevum Record** lens.
 
-![Aeviternity Galaxy view showing the Galactic Habitable Zone annulus and Ladder plot](docs/observatory.png)
+![Aeviternity full-bleed pixel-art spiral galaxy showing connected starfaring worlds](docs/observatory.png)
 
 ## Architecture
 
@@ -13,11 +13,11 @@ Aeviternity is a distributed multi-scale simulation that runs on Kubernetes and 
 - **`app/clock.js`** runs an adaptive cosmological step together with an Equation-Free multiscale loop: the focal star system steps as a spatial `8×8` watershed basin while the other 63 wells step coarsely, with periodic overlap validation printed as `Eq-Free drift`.
 - **`app/record.js`** filters live state into what a finite observer can detect—recombination fog, particle horizon, inverse-square technosignature decay, and Signor–Lipps preservation bias.
 - **`app/store.js` & `app/server.js`** separate two stateless HTTP API replicas from two lease-holding worker pods. Lua scripts fence every Redis commit by random lease token, retain immutable command receipts, store clickable checkpoints for historical forks, and drain a parallel `24×3` batch-study queue across workers.
-- **`app/web/`** renders three coordinated native-DPI geometric views (**Galaxy**, **Basin**, **Network**) alongside a clickable **Ladder** chart and progressive-disclosure threshold cards that unlock as transitions occur.
+- **`app/web/`** renders a full-bleed sunlit pixel-art viewport (`image-rendering: pixelated`) transitioning from Bayer-dithered primordial plasma (`t = 0`) to a two-arm spiral galaxy and living `32×32` isometric pixel islands (twin snow-capped peaks, forests, villages, launch spire, flooded fjord pass barrier, and creatures). Only whisper-light corner HUD pills float over the art; controls, the clickable **Ladder** chart, RAF/cooperation graph, cluster status, batch study, CSV export, and model references live inside the collapsible **Lab** drawer.
 
-| Basin (isometric relief + pass barrier) | Network (RAF closure + cooperation split) | Aevum Record (bias & horizon) |
+| Island (living world + pass bridge) | Lab drawer (Ladder + RAF/coop graph) | Observer Lens (bias & horizon) |
 |---|---|---|
-| ![Focal basin isometric relief slab](docs/basin.png) | ![RAF reaction closure and split cooperation graph](docs/network.png) | ![Aevum filtered record showing fossil traces and horizon](docs/aevum.png) |
+| ![Full-bleed sunlit pixel island view](docs/basin.png) | ![Lab drawer Graphs tab over live island](docs/network.png) | ![Observer lens showing golden horizon and fossil glints](docs/aevum.png) |
 
 ## Prerequisites
 
@@ -68,21 +68,21 @@ The namespace enforces the `restricted` Pod Security standard. Only non-sensitiv
 
 ### 3. Pull the published image (or build locally)
 
-Pull the tested `2.0.0` release image from GitHub Container Registry (built and scanned in [run 50451256385](https://github.com/jwm-dev/aeviternity/actions/runs/50451256385)), tag it locally to match the manifests, and load it into Kind:
+Pull the tested `2.1.0` release image from GitHub Container Registry (built and scanned in [run 50453186567](https://github.com/jwm-dev/aeviternity/actions/runs/50453186567)), tag it locally to match the manifests, and load it into Kind:
 
 ```powershell
-$image = 'ghcr.io/jwm-dev/aeviternity:27e8e3a045a6e3c86cfa8b246c618d6595c91ee5'
+$image = 'ghcr.io/jwm-dev/aeviternity:eca9a3354f499877b67b0374a651e6b5218c6dac'
 docker pull $image
-docker tag $image aeviternity:2.0.0
-kind load docker-image aeviternity:2.0.0 --name aevum
+docker tag $image aeviternity:2.1.0
+kind load docker-image aeviternity:2.1.0 --name aevum
 ```
 
 To build directly from source instead:
 
 ```powershell
-docker build --provenance=false --sbom=false -t aeviternity:2.0.0 .
-docker image ls aeviternity:2.0.0
-kind load docker-image aeviternity:2.0.0 --name aevum
+docker build --provenance=false --sbom=false -t aeviternity:2.1.0 .
+docker image ls aeviternity:2.1.0
+kind load docker-image aeviternity:2.1.0 --name aevum
 ```
 
 ### 4. Deploy and reach the application
@@ -98,7 +98,7 @@ kubectl -n aeviternity port-forward --address 127.0.0.1 svc/aeviternity 18787:80
 
 Expect two `aeviternity` API pods, two `engine` worker pods, one `redis` pod, and a `Bound` 1 GiB `redis-data` PVC. Leave the port-forward open and visit `http://127.0.0.1:18787/`. Health and status endpoints are `/healthz`, `/ready`, and `/api/status`.
 
-The simulation starts at `t = 0` (`Expansion`). Use `Play` / `Step` / `1×–16×` to control actual worker pacing, or click `+35 ticks` to advance quickly across regimes. Toggle `True State` vs. `Aevum Record` to inspect observational bias, click any tick on the bottom Ladder chart to fork from that checkpoint, or run `Study 24×3` to distribute 72 counterfactual runs across the worker pool.
+The simulation starts at `t = 0` (`Cooling`). Use the bottom capsule (`Play` / `Step` / `1×–16×` / `≫` / `↺`) to pace or fast-forward across regimes. Click any star to visit its pixel island, `Shift`+drag from a mature world to launch an interstellar relay, toggle **Lens** for the Observer fog and Place-Your-Bets quiz, or open **Lab** for threshold sliders, the clickable **Ladder** fork chart, live RAF/cooperation diagrams, cluster status, and `Study 24×3`.
 
 ## Run Tests Locally
 
@@ -164,7 +164,7 @@ kubectl -n aeviternity exec observer -- curl -fsS http://aeviternity/api/status
 3. Scans `image.tar` with digest-pinned `aquasec/trivy:0.77.0` (`--exit-code 1 --severity CRITICAL`).
 4. On `main` pushes only, uploads the scanned archive as an artifact and passes it to a separate `publish` job (`packages: write`) that tags and pushes the exact scanned image to GHCR under the full Git SHA.
 
-[Pull request #1 run 50447066167](https://github.com/jwm-dev/aeviternity/actions/runs/50447066167) demonstrates the intentional test-gate failure (`expected 2, actual 1`), skipping image build, scanning, and publishing. [Run 50451256385](https://github.com/jwm-dev/aeviternity/actions/runs/50451256385) built, scanned, and published the `2.0.0` release.
+[Pull request #1 run 50447066167](https://github.com/jwm-dev/aeviternity/actions/runs/50447066167) demonstrates the intentional test-gate failure (`expected 2, actual 1`), skipping image build, scanning, and publishing. [Run 50453186567](https://github.com/jwm-dev/aeviternity/actions/runs/50453186567) built, scanned, and published the `2.1.0` release.
 
 ## Optional OpenTofu Bonus
 
