@@ -1,0 +1,475 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <title>Aeviternity · Observatory</title>
+    <style>
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: #061423;
+        color: #fff4d9;
+        font:
+          15px/1.46 system-ui,
+          sans-serif;
+        overflow: hidden;
+        --honey: #ffd17e;
+        --mint: #8de8d2;
+        --ink: #071324;
+        --line: #bccdc739;
+      }
+      canvas#universe,
+      .veil {
+        position: fixed;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        image-rendering: pixelated;
+        touch-action: none;
+        cursor: grab;
+      }
+      .veil {
+        background: linear-gradient(
+          to bottom,
+          #03091cbb,
+          transparent 21%,
+          transparent 53%,
+          #050b1966 71%,
+          #020917f5 100%
+        );
+        pointer-events: none;
+      }
+      header,
+      footer {
+        position: fixed;
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        left: 3.5vw;
+        right: 3.5vw;
+      }
+      header {
+        top: 3.6vh;
+      }
+      footer {
+        bottom: 4vh;
+      }
+      button,
+      select {
+        font: inherit;
+        cursor: pointer;
+        color: inherit;
+        border: 1px solid transparent;
+        background: none;
+        padding: 8px 12px;
+        border-radius: 6px;
+      }
+      button:hover,
+      select {
+        background: #0a172cba;
+        border-color: var(--line);
+      }
+      button:focus-visible,
+      input:focus-visible {
+        outline: 2px solid var(--mint);
+      }
+      button:disabled {
+        opacity: 0.56;
+        cursor: default;
+      }
+      button svg,
+      header svg {
+        width: 19px;
+        height: 19px;
+        stroke: currentColor;
+        fill: none;
+        stroke-width: 1.6;
+        vertical-align: middle;
+      }
+      .brand {
+        font:
+          normal 19px Georgia,
+          serif;
+        letter-spacing: 0.21em;
+        text-shadow: 0 1px 6px #000;
+      }
+      #mark {
+        width: 38px;
+        height: 38px;
+        fill: var(--honey);
+        stroke: none;
+      }
+      .grow {
+        flex: 1;
+      }
+      header button,
+      footer button {
+        font-size: 14px;
+        white-space: nowrap;
+        display: flex;
+        align-items: center;
+        gap: 8px;
+      }
+      #online,
+      #lab {
+        background: #061325a8;
+        border-color: var(--line);
+      }
+      #online:before {
+        content: '';
+        height: 7px;
+        width: 7px;
+        border-radius: 50%;
+        background: currentColor;
+        box-shadow: 0 0 10px currentColor;
+      }
+      #online {
+        color: var(--mint);
+      }
+      #lab {
+        color: var(--honey);
+      }
+      #clockface {
+        position: fixed;
+        left: 3.5vw;
+        bottom: clamp(92px, 14vh, 160px);
+        pointer-events: none;
+        text-shadow: 0 2px 12px #041125;
+      }
+      h1,
+      h2 {
+        font:
+          400 clamp(25px, 3vw, 52px)/1.16 Georgia,
+          serif;
+        margin: 7px 0 12px;
+        letter-spacing: -0.02em;
+      }
+      .eyebrow,
+      #epoch,
+      dt {
+        font:
+          600 11px/1.4 ui-monospace,
+          Consolas,
+          monospace;
+        text-transform: uppercase;
+        letter-spacing: 0.15em;
+        color: var(--honey);
+      }
+      #readings {
+        display: flex;
+        gap: 2vw;
+        font-size: 14px;
+      }
+      #readings b {
+        margin-left: 7px;
+        font-weight: 550;
+        font-family: Consolas, monospace;
+        color: var(--mint);
+      }
+      #play {
+        background: var(--honey);
+        color: #1c1c2d;
+        width: 44px;
+        height: 44px;
+        justify-content: center;
+        border-radius: 50%;
+        padding: 0;
+      }
+      #speed {
+        font:
+          16px Consolas,
+          monospace;
+        width: 60px;
+        justify-content: center;
+      }
+      #track {
+        position: relative;
+        flex: 1;
+        height: 44px;
+      }
+      #track input {
+        appearance: none;
+        position: absolute;
+        margin: 0;
+        inset: 0;
+        width: 100%;
+        height: 44px;
+        background: none;
+        cursor: pointer;
+      }
+      #track:before {
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 18px;
+        height: 9px;
+        background: repeating-linear-gradient(90deg, #ede6ce60 0 1px, transparent 1px 2%);
+        content: '';
+      }
+      input::-webkit-slider-runnable-track {
+        height: 2px;
+        background: linear-gradient(to right, var(--honey) var(--at), #e9e9e950 var(--at));
+      }
+      input::-webkit-slider-thumb {
+        appearance: none;
+        width: 11px;
+        height: 11px;
+        transform: rotate(45deg);
+        margin-top: -4px;
+        background: var(--honey);
+        box-shadow: 0 0 10px #fcb04e;
+      }
+      input::-moz-range-track {
+        height: 2px;
+        background: #ede6ce99;
+      }
+      #scope {
+        position: fixed;
+        right: 3.5vw;
+        bottom: 15vh;
+        display: flex;
+        gap: 4px;
+        flex-direction: column;
+        background: #06152580;
+        border-radius: 6px;
+      }
+      #scope button {
+        font-size: 19px;
+        line-height: 22px;
+      }
+      dialog,
+      aside {
+        color: inherit;
+        background: #09182aef;
+        box-shadow: 0 16px 65px #0008;
+        border: 1px solid var(--line);
+        border-radius: 14px;
+        padding: 28px;
+        max-height: 80dvh;
+        overflow: auto;
+        scrollbar-width: thin;
+        backdrop-filter: blur(14px);
+      }
+      dialog {
+        width: min(580px, 93vw);
+      }
+      dialog::backdrop {
+        background: #02081b96;
+      }
+      aside {
+        position: fixed;
+        top: 13vh;
+        right: 3.5vw;
+        width: min(345px, 93vw);
+        max-height: 71dvh;
+        padding: 22px;
+      }
+      h2 {
+        font-size: 29px;
+        margin-top: 14px;
+      }
+      h3 {
+        font-weight: 500;
+        color: var(--honey);
+        font-size: 17px;
+        margin-bottom: 6px;
+      }
+      p {
+        color: #ccdade;
+        margin: 8px 0 16px;
+      }
+      a,
+      small,
+      code {
+        color: var(--mint);
+      }
+      small,
+      code {
+        font:
+          13px/1.6 Consolas,
+          monospace;
+        overflow-wrap: anywhere;
+      }
+      .close {
+        float: right;
+        font-size: 21px;
+        line-height: 1;
+        padding: 4px 8px;
+      }
+      aside button:not(.close),
+      dialog button:not(.close) {
+        border-color: var(--line);
+        color: var(--honey);
+      }
+      aside select {
+        display: block;
+        width: 100%;
+        margin: 6px 0 14px;
+      }
+      aside label {
+        font-size: 13px;
+        color: #c9d4db;
+      }
+      #transmit {
+        background: var(--honey);
+        color: #10182e;
+        width: 100%;
+        font-weight: 600;
+      }
+      #receipt {
+        display: block;
+        margin-top: 10px;
+      }
+      #record {
+        font-size: 13px;
+      }
+      hr {
+        border: 0;
+        border-top: 1px solid var(--line);
+        margin: 16px 0;
+      }
+      #hint {
+        position: fixed;
+        right: 3.5vw;
+        top: calc(3.6vh + 52px);
+        font-size: 13px;
+        color: #fff3da;
+        text-shadow: 0 1px 5px #000;
+        pointer-events: none;
+      }
+      #splash {
+        position: fixed;
+        top: 50%;
+        width: 100%;
+        text-align: center;
+        pointer-events: none;
+      }
+      @media (max-width: 760px) {
+        header,
+        footer {
+          gap: 4px;
+        }
+        .brand {
+          font-size: 13px;
+          letter-spacing: 0.12em;
+        }
+        header {
+          top: 2vh;
+        }
+        header button,
+        footer button {
+          padding: 7px;
+          font-size: 12px;
+        }
+        #mark {
+          width: 24px;
+        }
+        .optional {
+          display: none;
+        }
+        #readings {
+          font-size: 11px;
+          gap: 12px;
+        }
+        #readings b {
+          display: block;
+          margin: 0;
+          font-size: 13px;
+        }
+        #scope {
+          bottom: 16vh;
+        }
+        #scope button {
+          font-size: 16px;
+          padding: 5px 8px;
+        }
+        #clockface {
+          bottom: 13vh;
+          max-width: 82vw;
+        }
+        footer {
+          bottom: 3vh;
+        }
+        #play {
+          width: 35px;
+          height: 35px;
+        }
+        #speed {
+          font-size: 13px;
+          width: 43px;
+        }
+        #hint {
+          font-size: 11px;
+          top: 9vh;
+        }
+        #epoch {
+          font-size: 10px;
+        }
+        aside {
+          top: 12vh;
+          max-height: 74dvh;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <canvas
+      id="universe"
+      aria-label="Continuous pixel simulation. Drag to pan, wheel to magnify. Select animals or stars to inspect."
+    ></canvas>
+    <div class="veil"></div>
+    <header>
+      <svg id="mark" viewBox="0 0 32 32">
+        <path
+          d="M14 0h4v8h-4zM8 4h4v6H8zm12 0h4v6h-4zM4 8h4v4H4zm20 0h4v4h-4zM0 14h8v4H0zm24 0h8v4h-8zM4 20h4v4H4zm20 0h4v4h-4zM8 22h4v6H8zm12 0h4v6h-4zM14 24h4v8h-4z"
+        />
+        <path fill="#fff5cf" d="M14 9h4v5h5v4h-5v5h-4v-5H9v-4h5z" />
+      </svg>
+      <div class="brand">AEVITERNITY</div>
+      <div class="grow"></div>
+      <button id="method" class="optional">Field guide</button><button id="online">Connecting</button
+      ><button id="lab">Relay<span class="optional"> a signal</span> ↗</button>
+    </header>
+    <div id="hint"></div>
+    <section id="clockface">
+      <div id="epoch"></div>
+      <h1 id="date"></h1>
+      <div id="readings"></div>
+    </section>
+    <section id="scope">
+      <button id="plus" title="Magnify">+</button
+      ><button id="center" aria-label="Recenter" title="Recenter">◎</button
+      ><button id="minus" title="Zoom out">−</button>
+    </section>
+    <footer>
+      <button id="play" aria-label="Pause">Ⅱ</button><button id="speed" title="Camera speed">1×</button>
+      <div id="track">
+        <input
+          id="seek"
+          type="range"
+          min="0"
+          max="14.4"
+          step=".001"
+          value="0"
+          aria-label="Review observation history"
+        />
+      </div>
+      <button id="edge">Live ↗</button><button id="inspect">Inspect</button>
+    </footer>
+    <aside id="panel" hidden>
+      <button class="close" id="close" aria-label="Close">×</button>
+      <div id="detail"></div>
+    </aside>
+    <dialog id="modal">
+      <button class="close" id="dismiss" aria-label="Close">×</button>
+      <div id="sheet"></div>
+    </dialog>
+    <div id="splash" class="eyebrow">Resolving starlight…</div>
+    <script>
+      /*CODE*/
+    </script>
+  </body>
+</html>
