@@ -240,6 +240,17 @@ test('a written record can replace missing teachers, isolation interrupts learni
   assert.equal(isolated.world.insight, 0);
   assert.equal(isolated.world.towns.length, 0);
 });
+test('a received policy survives per-step persistence and subsequent training', () => {
+  let restored = at(205);
+  const continuous = structuredClone(restored);
+  for (let i = 0; i < 110; i++) {
+    stepSystem(continuous);
+    stepSystem(restored);
+    restored = JSON.parse(JSON.stringify(restored));
+  }
+  assert.ok(first(continuous, 'mutual'));
+  assert.deepEqual(restored, continuous);
+});
 test('relayed maintenance has a physical origin and arrival before the repair', () => {
   const s = at(720);
   const renewal = first(s, 'renew');

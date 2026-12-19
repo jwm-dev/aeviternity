@@ -156,7 +156,9 @@ function deliver(s) {
     n.candidate = a.weights;
     n.source = a.from;
     n.copies ??= {};
-    n.copies[a.from] = { received: s.year, weights: a.weights };
+    // Preserve the received observation even when the candidate becomes
+    // the live controller and subsequent local training changes its weights.
+    n.copies[a.from] = { received: s.year, weights: a.weights.slice() };
     const entry = event(
       s,
       'return',
