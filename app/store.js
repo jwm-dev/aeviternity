@@ -12,6 +12,7 @@ const {
   csvRow,
 } = require('./kernel');
 const { stepSystem, runTicks } = require('./clock');
+const { createStory, applyStoryCommand, stepStory } = require('./story');
 const { filterRecord } = require('./record');
 
 const BRANCHES = ['main', 'fork'];
@@ -55,6 +56,7 @@ async function ensureBranch(db, name = 'main', seed = 814) {
   const exists = await db.exists(keys[1]);
   if (exists) return false;
   const s = createState(seed, {}, name);
+  s.story = createStory(seed);
   const frame = summarize(s);
   const view = {
     owner: 'seed',
@@ -252,6 +254,7 @@ async function enqueueCommand(db, branch, payload) {
   };
   const allowed = new Set([
     'perturb', 'barrier', 'scramble', 'focus', 'edge', 'relay', 'unlock', 'pause', 'speed', 'step', 'fastforward',
+    'ripples', 'supernova', 'comet', 'nudge_orbit', 'vent_heat', 'volcano', 'slow_o2', 'asteroid', 'solar', 'burn_coal', 'broadcast',
   ]);
   if (!allowed.has(cmd.kind)) return { error: 'Unsupported command kind', status: 400 };
 
@@ -294,16 +297,20 @@ async function forkBranch(db, { fromBranch = 'main', tick = null, kind = null, p
 
   const srcState = JSON.parse(currentRaw || raw);
   let state = JSON.parse(raw);
+  if (!state.story) state.story = createStory(state.seed);
   if (rewind && Number.isInteger(tick) && tick >= 0 && state.tick > tick) {
     const replay = createState(srcState.seed, srcState.params, 'fork');
+    replay.story = createStory(srcState.seed);
     if (tick > 0) runTicks(replay, Math.min(200, tick));
     state = replay;
   }
   const forkState = seed
-    ? createState(seed, state.params, 'fork')
+    ? { ...createState(seed, state.params, 'fork'), story: createStory(seed) }
     : { ...state, branch: 'fork', parent: { branch: fromBranch, tick: state.tick, kind } };
   if (kind) {
-    applyCommand(forkState, { kind, params });
+    const handled = applyStoryCommand(forkState, { kind, params });
+    if (!handled) applyCommand(forkState, { kind, params });
+    stepStory(forkState);
     refreshSummary(forkState);
   }
   const frame = summarize(forkState);

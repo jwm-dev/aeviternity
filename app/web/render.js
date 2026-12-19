@@ -1,7 +1,9 @@
-// Handcrafted sunlit pixel-art renderer for Aeviternity 2.1.
-// Extends v1 Kestrel Sound's painted pixel craft across every scale on a full-bleed
-// aspect-correct pixel buffer: Bayer-dithered plasma -> 2-arm spiral nebula sky ->
-// rich 32x32 isometric islands driven strictly by live aevum-kernel/2.0 state.
+// Aeviternity 3.0 — Eight Nested Real-Scale Pixel-Art Dioramas (Polished).
+// Every era renders its actual physical scale driven strictly by live state.story:
+//   0 Genesis (plasma) -> 1 Stars (nebula filaments + SN) -> 2 Disk (accretion + comets) ->
+//   3 Vents (deep-sea magma + chimneys + protocells) -> 4 Oxygen (stromatolites + Snowball) ->
+//   5 Life (lush continent + coal strata + impacts) -> 6 Lights (rotating 3D pixel globe) ->
+//   7 Apex (3D hero world + orbital ring + local stars / dead world).
 let pxCtx;
 const BAYER4 = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
 
@@ -66,26 +68,12 @@ function pRamp(seq, n = 64) {
   });
 }
 
-function pSprite(x, y, rows, pal, flip = false) {
-  for (let j = 0; j < rows.length; j++) {
-    const row = rows[j];
-    for (let k = 0; k < row.length; k++) {
-      const col = pal[row[k]];
-      if (col) pDot(x + (flip ? row.length - 1 - k : k), y + j, col);
-    }
-  }
+function drawSparkle(x, y, r, c) {
+  pBox(x - r, y, r * 2 + 1, 1, c);
+  pBox(x, y - r, 1, r * 2 + 1, c);
+  pDot(x, y, '#fffbe6');
 }
 
-function drawCover(ctx, src, dw, dh, pad = 0) {
-  const sw = src.width;
-  const sh = src.height;
-  const scale = Math.max((dw + pad * 2) / sw, (dh + pad * 2) / sh);
-  const rw = (dw + pad * 2) / scale;
-  const rh = (dh + pad * 2) / scale;
-  ctx.drawImage(src, (sw - rw) / 2, (sh - rh) / 2, rw, rh, -pad, -pad, dw + pad * 2, dh + pad * 2);
-}
-
-// Smooth value noise for coastlines, dust lanes, nebulae, and primordial plasma.
 const N_TAB = Float32Array.from({ length: 128 * 128 }, (_, i) => rand(i, 71, 3));
 function vNoise(x, y) {
   const a = Math.floor(x);
@@ -101,304 +89,6 @@ function fbm(x, y) {
   return vNoise(x, y) * 0.52 + vNoise(x * 2 + 11, y * 2 + 7) * 0.28 + vNoise(x * 4 + 3, y * 4 + 19) * 0.2;
 }
 
-// ---------- Offscreen Pixel Buffers for Skies & Waters ----------
-const SKY_W = 540;
-const SKY_H = 324;
-const skyCanvas = document.createElement('canvas');
-skyCanvas.width = SKY_W;
-skyCanvas.height = SKY_H;
-const plasmaCanvas = document.createElement('canvas');
-plasmaCanvas.width = SKY_W;
-plasmaCanvas.height = SKY_H;
-
-function buildSkyTextures() {
-  // Deep midnight-indigo cosmos with a sweeping 2-arm logarithmic spiral galaxy,
-  // warm barred core, dusty rose-ochre lanes, and cool teal-cyan star-forming spurs.
-  const spacePal = pRamp(['#060d18', '#0a1829', '#11253a', '#1a3850', '#2b4f63', '#615060', '#a9675c', '#df9866', '#f7d89c'], 64);
-  const coolPal = pRamp(['#132a40', '#1d4c66', '#337d8c', '#69c2be', '#b8f0ea'], 32);
-  const sCtx = skyCanvas.getContext('2d');
-  const img = sCtx.createImageData(SKY_W, SKY_H);
-  for (let y = 0; y < SKY_H; y++) {
-    for (let x = 0; x < SKY_W; x++) {
-      const dx = (x - SKY_W / 2) / 145;
-      const dy = (y - SKY_H / 2) / 122;
-      const r = Math.hypot(dx, dy);
-      const ang = Math.atan2(dy, dx);
-      const warp = fbm(dx * 2.1 + 4, dy * 2.1 - 3);
-      const logR = Math.log(r + 0.12);
-      // Graceful 2-arm log spiral + delicate secondary spur modulation
-      const major = Math.pow(0.5 + 0.5 * Math.cos(2 * (ang - 2.35 * logR + warp * 0.55)), 1.9);
-      const spur = Math.pow(0.5 + 0.5 * Math.cos(4 * (ang - 2.65 * logR - warp * 0.38)), 2.8);
-      const bar = Math.exp(-((dx * 0.9 + dy * 0.42) ** 2) * 3.8 - ((dy * 0.9 - dx * 0.42) ** 2) * 18);
-      const disc = Math.exp(-r * r * 0.72);
-      const halo = Math.exp(-r * r * 0.25);
-      const dust = fbm(dx * 4.5 + 8, dy * 4.5 + 2);
-      const bayer = (BAYER4[(x & 3) + ((y & 3) << 2)] / 16 - 0.5) * 0.068;
-
-      const warmV = clamp(
-        0.04 +
-        halo * 0.11 +
-        disc * (0.14 + major * 0.28 + spur * 0.09) +
-        bar * 0.34 +
-        Math.exp(-r * r * 8.5) * 0.48 -
-        dust * disc * 0.16 +
-        bayer,
-      );
-      let col = parseInt(spacePal[Math.round(warmV * 64)].slice(1), 16);
-      // Blend cool cyan-teal glow smoothly all the way to zero along outer spiral arms.
-      const cyanMix = clamp((major * 0.6 + spur * 0.4) * Math.exp(-((r - 0.65) ** 2) * 1.9) * (0.45 + dust * 0.72) * 0.56);
-      if (cyanMix > 0.005) {
-        const cc = parseInt(coolPal[Math.round(clamp(major * 0.7 + dust * 0.35) * 32)].slice(1), 16);
-        const cr = Math.round(((col >> 16) & 255) * (1 - cyanMix) + ((cc >> 16) & 255) * cyanMix);
-        const cg = Math.round(((col >> 8) & 255) * (1 - cyanMix) + ((cc >> 8) & 255) * cyanMix);
-        const cb = Math.round((col & 255) * (1 - cyanMix) + (cc & 255) * cyanMix);
-        col = (cr << 16) | (cg << 8) | cb;
-      }
-      const idx = (y * SKY_W + x) * 4;
-      img.data[idx] = col >> 16;
-      img.data[idx + 1] = (col >> 8) & 255;
-      img.data[idx + 2] = col & 255;
-      img.data[idx + 3] = 255;
-    }
-  }
-  sCtx.putImageData(img, 0, 0);
-  // Crisp distant stars clustered lightly along the spiral arms.
-  for (let i = 0; i < 820; i++) {
-    const sx = Math.floor(rand(i, 19) * SKY_W);
-    const sy = Math.floor(rand(i, 41) * SKY_H);
-    sCtx.fillStyle = i % 13 === 0 ? '#ffe5aa' : i % 6 === 0 ? '#b7ecff' : i % 3 === 0 ? '#ffd4c288' : '#8db0cc77';
-    sCtx.fillRect(sx, sy, 1, 1);
-  }
-  // Tiny luminous spiral knots.
-  for (let i = 0; i < 90; i++) {
-    const arm = i % 2 ? Math.PI : 0;
-    const t = 0.25 + rand(i, 7) * 1.15;
-    const a = arm + 2.35 * Math.log(t + 0.12) + (rand(i, 13) - 0.5) * 0.45;
-    const px = Math.round(SKY_W / 2 + Math.cos(a) * t * 145);
-    const py = Math.round(SKY_H / 2 + Math.sin(a) * t * 122);
-    if (px < 0 || py < 0 || px >= SKY_W || py >= SKY_H) continue;
-    sCtx.fillStyle = i % 4 === 0 ? '#ffcf8caa' : '#96f0e588';
-    sCtx.fillRect(px, py, 1, 1);
-    if (i % 7 === 0) sCtx.fillRect(px + 1, py, 1, 1);
-  }
-
-  // Luminous sunlit amber-peach Bayer-dithered primordial plasma (t = 0).
-  const hotPal = pRamp(['#2b172d', '#6b2a41', '#ae473e', '#e27b43', '#f6b15c', '#ffe299', '#fff8de'], 64);
-  const pCtx = plasmaCanvas.getContext('2d');
-  const pImg = pCtx.createImageData(SKY_W, SKY_H);
-  for (let y = 0; y < SKY_H; y++) {
-    for (let x = 0; x < SKY_W; x++) {
-      const dx = (x - SKY_W / 2) / 160;
-      const dy = (y - SKY_H / 2) / 130;
-      const r = Math.hypot(dx, dy);
-      const n1 = fbm(dx * 2.1 + 3, dy * 1.9 + 11);
-      const n2 = fbm(dx * 3.8 + n1 * 2.2, dy * 3.4 - n1 * 1.8);
-      const glow = clamp(1.16 - r * 0.68);
-      const bayer = (BAYER4[(x & 3) + ((y & 3) << 2)] / 16 - 0.5) * 0.07;
-      const v = clamp(glow * 0.52 + n2 * 0.42 + Math.exp(-r * r * 5.2) * 0.34 + bayer);
-      const col = parseInt(hotPal[Math.round(v * 64)].slice(1), 16);
-      const idx = (y * SKY_W + x) * 4;
-      pImg.data[idx] = col >> 16;
-      pImg.data[idx + 1] = (col >> 8) & 255;
-      pImg.data[idx + 2] = col & 255;
-      pImg.data[idx + 3] = 255;
-    }
-  }
-  pCtx.putImageData(pImg, 0, 0);
-}
-buildSkyTextures();
-
-// ---------- Hand-Crafted Kestrel-Sound-Grade Pixel Sprites ----------
-const PIKA_ROWS = [
-  '    ###  ##     ',
-  '   #hoh##ho#    ',
-  '   #hrrhhro#    ',
-  '   #whhhhhhh#   ',
-  '  #whhhhhhhho#  ',
-  ' #whhhhhhhhhho# ',
-  ' #hh#hhhh#hhho# ',
-  ' #hh#hwwh#hhho# ',
-  ' #ppww##wwppho##',
-  ' #owwwwwwwhhoo#w',
-  '  #owwwwwwooos##',
-  '   ##ssoosss##  ',
-  '    ##   ##     ',
-];
-const RAIDER_ROWS = [
-  '  #   ##  ##  # ',
-  ' #r# #hh##hh##r#',
-  '  ###hrrhhrrh## ',
-  '   #hh#hhhh#h#  ',
-  '  #hhh#eeee#hh# ',
-  ' #hohhhhhhhhhoh#',
-  ' #ooh#w####w#oo#',
-  '  #oowwwwwwwwo# ',
-  '   ##ss####ss## ',
-  '    ##      ##  ',
-];
-
-function drawPika(x, y, coat, coop, flip, hop, blink) {
-  x = Math.round(x);
-  y = Math.round(y);
-  pOval(x, y, 6, 1, '#243e3c66');
-  if (coop) {
-    const pal = {
-      '#': '#47332b',
-      h: pMix('#b96634', '#fff3d2', coat),
-      r: '#e19176',
-      o: pMix('#8b492b', '#ddba8c', coat),
-      s: pMix('#6b4335', '#ad8461', coat),
-      w: '#fff4d5',
-      p: '#f09b77',
-    };
-    pSprite(x - 8, y - 12 - hop, PIKA_ROWS, pal, flip);
-    if (blink) pBox(x + (flip ? -2 : -4), y - 6 - hop, 5, 1, pal.h);
-  } else {
-    const pal = {
-      '#': '#2b1318',
-      h: '#7a2c2f',
-      r: '#c94c42',
-      e: '#ffe184',
-      o: '#521e25',
-      s: '#3b151c',
-      w: '#f0b89e',
-    };
-    pSprite(x - 8, y - 9 - hop, RAIDER_ROWS, pal, flip);
-  }
-}
-
-function drawFir(x, y, s, snow = 0, hue = 0) {
-  x = Math.round(x);
-  y = Math.round(y);
-  const p = hue > 0.5
-    ? ['#163e39', '#235746', '#387657', '#689445', '#b4c952']
-    : ['#153e40', '#1e5751', '#257266', '#4a9770', '#92bb64'];
-  pOval(x + 2, y, 6, 2, '#193b3455');
-  pBox(x - 1, y - 9, 3, 10, '#503733');
-  pBox(x - 1, y - 6, 1, 6, '#ad6641');
-  const h = 13 + s * 3;
-  for (let j = 0; j < 4; j++) {
-    const r = Math.floor(5 + s * 0.64 - j * 0.9);
-    const b = y - 3 - Math.floor((j * (h - 3)) / 4);
-    const t = j === 3 ? y - h - 3 : b - r - 2;
-    for (let k = b; k >= t; k--) {
-      const w = Math.round(r * ((k - t) / Math.max(1, b - t)) ** 1.38);
-      const v = rand(x, k, j);
-      if (k === b) {
-        pBox(x - w + 1, k, Math.max(1, 2 * w - 1), 1, p[0]);
-        continue;
-      }
-      pBox(x - w - 1, k, w * 2 + 2, 1, p[0]);
-      pBox(x - w, k, w * 2 + 1, 1, p[1]);
-      pBox(x - w, k, w + 1, 1, p[2]);
-      if (w > 0) {
-        pBox(x - w, k, Math.ceil(w * 0.62), 1, p[3]);
-        if (v < 0.64) pDot(x + 1, k, p[2]);
-      }
-      if (k > t + 1 && v > 0.57) pDot(x - w - 1, k, p[3]);
-      if (k === t || v < 0.23) pDot(x - w, k, p[4]);
-      if (snow > 0.35 && k < b - 1) {
-        pBox(x - w - 1, k, w + 2, 1, '#fffbe4');
-        pBox(x + 1, k, w, 1, '#bedbd8');
-      }
-    }
-  }
-}
-
-function drawShrub(x, y, s, hue = 0, autumn = 0) {
-  x = Math.round(x);
-  y = Math.round(y);
-  const p = autumn > 0.55
-    ? ['#704637', '#aa6433', '#de8132', '#f5aa37', '#ffda60']
-    : hue > 0.45
-      ? ['#385234', '#547530', '#84a237', '#b6c940', '#e4e968']
-      : ['#21513d', '#35774b', '#60a04e', '#8cc858', '#cae569'];
-  const r = 4 + s;
-  pOval(x + 2, y, r, 2, '#29422650');
-  pBox(x - 1, y - 7, 3, 8, '#573e2d');
-  pBox(x - 1, y - 5, 1, 5, '#b16e41');
-  for (const [dx, dy, h] of [[2, 0, 0], [-3, -1, 1], [0, -4, 2]]) {
-    const a = x + dx;
-    const b = y - 5 - s + dy;
-    pOval(a, b, r, r, p[0]);
-    pOval(a, b - 1, r - 1, r - 1, p[1]);
-    pOval(a - 1, b - 2, r - 2, r - 2, p[2]);
-    pOval(a - 2, b - 3, Math.max(1, r - 3), Math.max(1, r - 3), p[3]);
-    for (let j = 0; j < 7; j++) {
-      const u = Math.floor(rand(x, y, h, j) * (2 * r - 1)) - r + 1;
-      const v = Math.floor(rand(y, x, h, j) * r) - r + 1;
-      if (u * u + v * v <= r * r) pBox(a + u, b + v, 2, 1, p[clamp(3 + Math.sign(-u) - (j % 2), 0, 4)]);
-    }
-  }
-}
-
-function drawRock(x, y, size = 2, icy = false) {
-  pOval(x + 1, y, size + 1, 1, '#28393560');
-  pOval(x, y - 1, size, Math.max(1, size - 1), icy ? '#51758a' : '#475653');
-  pOval(x - 1, y - 2, Math.max(1, size - 1), Math.max(0, size - 2), icy ? '#9cc2d4' : '#8b9584');
-  pBox(x - size + 1, y - size, size, 1, icy ? '#eef9ff' : '#efe2bf');
-}
-
-function drawHerbs(x, y, r) {
-  const c = r > 0.55 ? '#ea7343' : r > 0.22 ? '#ffd243' : '#fff7df';
-  pBox(x, y - 3, 1, 4, '#4a7e36');
-  pBox(x - 2, y - 2, 2, 1, '#6c9227');
-  pDot(x + 1, y - 1, '#397039');
-  pBox(x - 1, y - 4, 3, 2, c);
-  pDot(x, y - 4, '#fff6a2');
-}
-
-function drawCottage(x, y, tall, lit, smokeT) {
-  const w = 5;
-  const h = 5 + tall;
-  pOval(x, y + 1, 6, 2, '#1f2e2855');
-  pBox(x - w, y - h, w + 1, h, '#ffe2a6');
-  pBox(x + 1, y - h, w, h, '#bc7d50');
-  pBox(x - 2, y - 4, 3, 4, '#543c31');
-  if (lit) {
-    pBox(x + 2, y - h + 2, 2, 2, '#ffe88a');
-    pBox(x - 4, y - h + 2, 2, 2, '#ffe88a');
-  }
-  for (let i = 0; i <= w; i++) {
-    pBox(x - w - 1 + i, y - h - i, w + 1 - i, 1, i % 2 ? '#df663e' : '#f5914e');
-    pBox(x, y - h - i, w + 2 - i, 1, i === 0 ? '#6e342d' : '#a84434');
-  }
-  if (lit) {
-    for (let k = 0; k < 3; k++) {
-      const a = (smokeT * 2.1 + k * 2.1) % 7;
-      pDot(x + 1 + Math.sin(smokeT + k) * 1.4, y - h - w - a, '#fff9df99');
-    }
-  }
-}
-
-function drawSpire(x, y, t) {
-  pOval(x, y + 1, 6, 2, '#182b2e66');
-  pBox(x - 4, y - 5, 8, 5, '#dfd9c3');
-  pBox(x + 1, y - 5, 4, 5, '#918d7e');
-  pBox(x - 2, y - 13, 5, 8, '#f6edd1');
-  pBox(x, y - 13, 3, 8, '#c5b492');
-  pBox(x - 1, y - 19, 3, 6, '#ffd272');
-  const pulse = 0.5 + 0.5 * Math.sin(t * 4);
-  if (pulse > 0.25) pOval(x, y - 20, pulse > 0.7 ? 2 : 1, 1, '#fff8cf');
-  if (pulse > 0.65) pRing(x, y - 20, 5 + ((t * 6) % 6), '#ffda8899', 2);
-}
-
-function drawBird(x, y, t) {
-  const flap = Math.round(Math.sin(t) * 1.3);
-  pBox(x, y, 2, 1, '#304c50');
-  pBox(x - 2, y - 1, 2, 1, '#405455');
-  pBox(x + 2, y - 1, 2, 1, '#405455');
-  pDot(x - 3, y - 1 + flap, '#405455');
-  pDot(x + 4, y - 1 + flap, '#405455');
-}
-
-function drawSparkle(x, y, r, c) {
-  pBox(x - r, y, r * 2 + 1, 1, c);
-  pBox(x, y - r, 1, r * 2 + 1, c);
-  pDot(x, y, '#fffbe6');
-}
-
-// Compute crisp integer-proportional pixel dimensions with NO aspect distortion.
 function fitBuffer(canvas, pxTarget) {
   const vw = canvas.clientWidth || innerWidth;
   const vh = canvas.clientHeight || innerHeight;
@@ -411,324 +101,468 @@ function fitBuffer(canvas, pxTarget) {
   return { vw, vh, targetW, targetH };
 }
 
-// ---------- VIEW 1: FULL-BLEED PIXEL COSMOS & SPIRAL GALAXY ----------
-function renderPixelGalaxy(canvas, state, record, cam, ui, nowSec) {
-  const vw0 = canvas.clientWidth || innerWidth;
-  const { vw, vh, targetW, targetH } = fitBuffer(canvas, vw0 < 720 ? 1.85 : 2.5);
-  const ctx = canvas.getContext('2d');
-  pxCtx = ctx;
-  ctx.imageSmoothingEnabled = false;
-
-  drawCover(ctx, skyCanvas, targetW, targetH, 0);
-
-  // Luminous cooling crossfade from sunlit amber primordial plasma (t = 0).
-  const cmbAlpha = clamp((state.cosmos.Tcmb - 1600) / 5200);
-  if (cmbAlpha > 0.01) {
-    ctx.save();
-    ctx.globalAlpha = cmbAlpha;
-    const drift = Math.sin(nowSec * 0.2) * 6;
-    ctx.translate(drift, Math.cos(nowSec * 0.16) * 4);
-    drawCover(ctx, plasmaCanvas, targetW, targetH, 12);
-    ctx.restore();
-  }
-
-  const cx = Math.round(targetW / 2 + cam.panX * 0.4);
-  const cy = Math.round(targetH / 2 + cam.panY * 0.4);
-  const Rmax = Math.min(targetW, targetH) * 0.42 * cam.zoom;
-  const toPx = (x, y) => [cx + (x / 16.5) * Rmax, cy + (y / 16.5) * Rmax];
-
-  // Twinkling ambient background stars (faded during opaque plasma).
-  if (cmbAlpha < 0.72) {
-    for (let i = 0; i < 46; i++) {
-      const bx = Math.floor(rand(i, 91) * targetW);
-      const by = Math.floor(rand(i, 103) * targetH);
-      const tw = Math.sin(nowSec * 2.1 + i * 1.7);
-      if (tw > 0.62) drawSparkle(bx, by, tw > 0.9 ? 2 : 1, i % 3 ? '#cbeeff88' : '#ffe4a188');
+function fillDitherSky(w, h, pal, warp = 0) {
+  const maxI = pal.length - 1;
+  for (let y = 0; y < h; y += 2) {
+    const f = y / h;
+    for (let x = 0; x < w; x += 2) {
+      const b = (BAYER4[((x >> 1) & 3) + (((y >> 1) & 3) << 2)] / 16 - 0.5) * 0.14;
+      const idx = Math.round(clamp(f * 0.94 + Math.sin(x * 0.025) * warp + b) * maxI);
+      pBox(x, y, 2, 2, pal[idx]);
     }
   }
+}
 
-  // Soft galactic bulge glow — ONLY fades in after primordial plasma clears!
-  const coreFade = clamp(1 - cmbAlpha * 1.6);
-  if (coreFade > 0.04) {
-    const coreR = Math.max(7, Math.round(Rmax * 0.12));
-    ctx.save();
-    ctx.globalAlpha = coreFade;
-    pOval(cx, cy, coreR + 6, Math.round((coreR + 6) * 0.75), '#d46a4a24');
-    pOval(cx, cy, coreR, Math.round(coreR * 0.75), '#f5a85b35');
-    pOval(cx, cy, Math.max(3, Math.round(coreR * 0.4)), Math.max(2, Math.round(coreR * 0.34)), '#ffda88aa');
-    pOval(cx, cy, 2, 2, '#fff9df');
-    ctx.restore();
-  }
+// Precomputed offscreen pixel buffers for silky 60fps Era 0 plasma & Era 1 cosmic web!
+const BUF_W = 480;
+const BUF_H = 288;
+const plasmaCanvas = document.createElement('canvas');
+plasmaCanvas.width = BUF_W;
+plasmaCanvas.height = BUF_H;
+const webCanvas = document.createElement('canvas');
+webCanvas.width = BUF_W;
+webCanvas.height = BUF_H;
 
-  // Subtle astrolabe ticks marking the habitable GHZ annulus.
-  if (cmbAlpha < 0.5) {
-    pRing(cx, cy, (6.0 / 16.5) * Rmax, '#7ee3cb24', 4, nowSec * 0.015);
-    pRing(cx, cy, (11.2 / 16.5) * Rmax, '#7ee3cb24', 5, -nowSec * 0.012);
-  }
+(() => {
+  // Era 0: Sunlit amber-peach-cream recombination plasma.
+  const hotPal = pRamp(['#2c162b', '#6d2a40', '#b2483e', '#e57c43', '#f7b25c', '#ffe39a', '#fff8e0'], 64);
+  const pCtx = plasmaCanvas.getContext('2d');
+  const pImg = pCtx.createImageData(BUF_W, BUF_H);
+  // Era 1: Painterly ridged cosmic-web nebula filaments (zero wireframes!).
+  const webPal = pRamp(['#040812', '#091529', '#132a47', '#214d6b', '#417185', '#9d605d', '#e59a64', '#fff0c4'], 64);
+  const wCtx = webCanvas.getContext('2d');
+  const wImg = wCtx.createImageData(BUF_W, BUF_H);
+  for (let y = 0; y < BUF_H; y++) {
+    for (let x = 0; x < BUF_W; x++) {
+      const dx = (x - BUF_W / 2) / 145;
+      const dy = (y - BUF_H / 2) / 118;
+      const r = Math.hypot(dx, dy);
+      const bayer = (BAYER4[(x & 3) + ((y & 3) << 2)] / 16 - 0.5) * 0.07;
 
-  // Active light-cone horizon ring in Observer (Aevum) lens mode.
-  const isAevum = ui.lens === 'aevum' && record;
-  if (isAevum && !record.opaqueCmb) {
-    const obs = state.wells[record.observerWellId];
-    const [ox, oy] = toPx(obs.x, obs.y);
-    pRing(ox, oy, (record.horizonKpc / 16.5) * Rmax, '#ffcf7288', 3, nowSec * 0.06);
-  }
+      const n1 = fbm(dx * 2.2 + 3, dy * 2.0 + 11);
+      const n2 = fbm(dx * 3.9 + n1 * 2.1, dy * 3.5 - n1 * 1.7);
+      const vp = clamp(clamp(1.15 - r * 0.66) * 0.52 + n2 * 0.42 + Math.exp(-r * r * 5.0) * 0.34 + bayer);
+      const pc = parseInt(hotPal[Math.round(vp * 64)].slice(1), 16);
 
-  // Subtle glowing connection filaments between active worlds.
-  for (const e of state.edges) {
-    const a = state.wells[e.from];
-    const b = state.wells[e.to];
-    if (a.owner === null || b.owner === null) continue;
-    if (isAevum && (!record.visibleWells[e.from].detectedLive || !record.visibleWells[e.to].detectedLive)) continue;
-    const [ax, ay] = toPx(a.x, a.y);
-    const [bx, by] = toPx(b.x, b.y);
-    pLine(ax, ay, bx, by, e.open ? '#7ee3cb44' : '#f06e5c30', 2);
-  }
+      // Ridged noise creates organic cosmic-web filaments & dark voids!
+      const warpX = dx * 2.1 + fbm(dx * 1.4 + 2, dy * 1.4 + 7) * 1.4;
+      const warpY = dy * 2.1 + fbm(dx * 1.4 + 9, dy * 1.4 - 3) * 1.4;
+      const ridge1 = 1 - Math.abs(fbm(warpX + 1.2, warpY - 2.3) * 2 - 1);
+      const ridge2 = 1 - Math.abs(fbm(warpX * 1.9 - 3, warpY * 1.9 + 5) * 2 - 1);
+      const fil = Math.pow(clamp(ridge1 * 0.7 + ridge2 * 0.45), 2.7);
+      const vw = clamp(0.05 + fil * (0.48 + Math.exp(-r * r * 0.9) * 0.42) + Math.exp(-r * r * 4.5) * 0.24 + bayer * 0.8);
+      const wc = parseInt(webPal[Math.round(vw * 64)].slice(1), 16);
 
-  // Glowing curved comet trails for delayed interstellar flights.
-  if (!isAevum) {
-    for (const f of state.inFlight) {
-      const a = state.wells[f.from];
-      const b = state.wells[f.to];
-      if (!a || !b) continue;
-      const [ax, ay] = toPx(a.x, a.y);
-      const [bx, by] = toPx(b.x, b.y);
-      const mx = (ax + bx) / 2 - (by - ay) * 0.2;
-      const my = (ay + by) / 2 + (bx - ax) * 0.2;
-      const u = clamp((state.tick - f.departT) / Math.max(1, f.arriveT - f.departT));
-      for (let s = 0; s < 14; s++) {
-        const q = clamp(u - s * 0.04);
-        const px = (1 - q) * (1 - q) * ax + 2 * (1 - q) * q * mx + q * q * bx;
-        const py = (1 - q) * (1 - q) * ay + 2 * (1 - q) * q * my + q * q * by;
-        pDot(px, py, s === 0 ? '#fffbe2' : f.manual ? '#ffcf72bb' : '#7ee3cb77');
-      }
+      const idx = (y * BUF_W + x) * 4;
+      pImg.data[idx] = pc >> 16; pImg.data[idx + 1] = (pc >> 8) & 255; pImg.data[idx + 2] = pc & 255; pImg.data[idx + 3] = 255;
+      wImg.data[idx] = wc >> 16; wImg.data[idx + 1] = (wc >> 8) & 255; wImg.data[idx + 2] = wc & 255; wImg.data[idx + 3] = 255;
     }
   }
+  pCtx.putImageData(pImg, 0, 0);
+  wCtx.putImageData(wImg, 0, 0);
+})();
 
-  // Draw all 64 crisp pixel-art star systems.
+function drawCover(ctx, src, dw, dh, pad = 0) {
+  const scale = Math.max((dw + pad * 2) / src.width, (dh + pad * 2) / src.height);
+  const rw = (dw + pad * 2) / scale;
+  const rh = (dh + pad * 2) / scale;
+  ctx.drawImage(src, (src.width - rw) / 2, (src.height - rh) / 2, rw, rh, -pad, -pad, dw + pad * 2, dh + pad * 2);
+}
+
+// ---------- ERA 0: GENESIS (380 kyr Recombination Plasma & Acoustic Ripples) ----------
+function renderGenesis(ctx, vw, vh, w, h, st, now) {
+  const coolFrac = clamp((3050 - st.surfaceT) / 2950);
+  pBox(0, 0, w, h, '#060c18');
+  ctx.save();
+  ctx.globalAlpha = clamp(1 - coolFrac * 0.78, 0.22, 1);
+  ctx.translate(Math.sin(now * 0.22) * 5, Math.cos(now * 0.17) * 4);
+  drawCover(ctx, plasmaCanvas, w, h, 10);
+  ctx.restore();
+
+  const nRip = Math.round(3 + st.ripples * 5);
+  for (let i = 0; i < nRip; i++) {
+    const rx = (0.18 + rand(i, 17, 2) * 0.64) * w;
+    const ry = (0.2 + rand(i, 31, 4) * 0.6) * h;
+    const phase = ((now * 16 + i * 24) % 95) * (0.65 + st.ripples * 0.55);
+    pRing(rx, ry, phase, coolFrac > 0.6 ? '#8ea8d944' : '#fff6d84c', 3, now * 0.1);
+    pOval(rx, ry, 2 + Math.round(st.ripples * 2), 2 + Math.round(st.ripples * 2), coolFrac > 0.55 ? '#5974ad33' : '#fff4cf38');
+  }
+  return [{ kind: 'plasma', x: vw / 2, y: vh / 2, r: 999 }];
+}
+
+// ---------- ERA 1: STARS (Painterly Collapsing Cosmic Web & Supernovae) ----------
+function renderStars(ctx, vw, vh, w, h, s, st, now) {
+  pBox(0, 0, w, h, '#040812');
+  // Subtle gravitational zoom inward as st.collapse advances!
+  const zoom = 1.0 + st.collapse * 0.24;
+  ctx.save();
+  ctx.translate(w / 2, h / 2);
+  ctx.scale(zoom, zoom);
+  ctx.rotate(now * 0.008);
+  ctx.translate(-w / 2, -h / 2);
+  drawCover(ctx, webCanvas, w, h, 26);
+  ctx.restore();
+
+  // Warm rose-gold dust tint shifting brighter as supernovae enrich heavyZ!
+  if (st.heavyZ > 0.05) {
+    ctx.fillStyle = `rgba(214, 118, 66, ${(st.heavyZ * 0.14).toFixed(3)})`;
+    ctx.fillRect(0, 0, w, h);
+  }
+
+  // Scattered blue-white Population III star clusters blooming inside dense web ridges!
   const hits = [];
-  for (const w of state.wells) {
-    const [sx, sy] = toPx(w.x, w.y);
-    const obs = isAevum ? record.visibleWells[w.id] : null;
-    if (cmbAlpha > 0.72) continue;
-    hits.push({ kind: 'well', id: w.id, x: (sx / targetW) * vw, y: (sy / targetH) * vh, r: 16 });
-
-    if (!isAevum && w.sterilizedAt >= 0 && state.tick - w.sterilizedAt <= 14) {
-      const age = (state.tick - w.sterilizedAt) / 14;
-      pRing(sx, sy, 4 + age * 16, age < 0.5 ? '#ff9d69' : '#f06e5c88', 2);
-    }
-
-    if (obs && !obs.observable) {
-      if (Math.sin(nowSec + w.id) > -0.15) pDot(sx, sy, '#3c536688');
-      continue;
-    }
-    if (obs && !obs.detectedLive) {
-      if (obs.fossilTrace) {
-        pDiamond(sx, sy, 2, '#ffcf72aa');
-        pDot(sx, sy, '#fff5cf');
-      } else {
-        pDot(sx, sy, '#6e8ea077');
-      }
-      continue;
-    }
-
-    if (w.tier >= 5) {
-      const pr = w.tier >= 6 ? 4 : 3;
-      pOval(sx, sy, pr + 2, pr + 2, w.tier >= 6 ? '#ffcf7230' : '#7ee3cb26');
-      pOval(sx, sy, pr, pr, w.tier >= 6 ? '#1f646b' : '#256b64');
-      pOval(sx - 1, sy - 1, pr - 1, pr - 1, '#58c9b5');
-      pDot(sx + 1, sy, '#ffe58f');
-      pDot(sx - 1, sy + 1, '#ffe58f');
-      if (w.tier >= 6) drawSparkle(sx, sy, Math.sin(nowSec * 3 + w.id) > 0.2 ? 5 : 4, '#ffcf725a');
-    } else if (w.tier >= 2) {
-      pOval(sx, sy, 4, 4, '#7ee3cb26');
-      pOval(sx, sy, 3, 3, '#1f6d6c');
-      pOval(sx - 1, sy - 1, 2, 2, '#78d4a4');
-      pDot(sx - 1, sy - 1, '#e8ffd8');
-    } else if (w.rafClosed) {
-      pOval(sx, sy, 3, 3, '#3c9e9544');
-      pOval(sx, sy, 2, 2, '#2d8d88');
-      pDot(sx, sy, '#a6fff0');
-    } else if (w.hasSolvent) {
-      pOval(sx, sy, 2, 2, '#2d8ca3');
-      pDot(sx - 1, sy - 1, '#a9f2ff');
-    } else if (w.hasRocky) {
-      pOval(sx, sy, 2, 2, w.rKpc < 6 ? '#b85b3f' : '#c28c57');
-      pDot(sx - 1, sy - 1, '#f0cb8d');
-    } else if (w.Z > 0.01) {
-      pDot(sx, sy, '#ffe2a6cc');
-      if (Math.sin(nowSec * 2 + w.id) > 0.6) pDot(sx + 1, sy, '#fff6dc77');
+  for (let i = 0; i < 42; i++) {
+    const sx = (0.08 + rand(s.seed, i, 19) * 0.84) * w;
+    const sy = (0.08 + rand(s.seed, i, 41) * 0.84) * h;
+    const tw = Math.sin(now * 3.1 + i * 1.9);
+    if (i < 16 && (st.collapse > 0.08 || i < 8)) {
+      pOval(sx, sy, 6, 5, i % 3 ? '#7ac8ff1e' : '#ffcf881e');
+      drawSparkle(sx, sy, tw > 0.35 ? 3 : 2, i % 3 ? '#bfe8ff' : '#fff0c4');
+      hits.push({ kind: 'knot', id: i, x: (sx / w) * vw, y: (sy / h) * vh, r: 22 });
     } else {
-      // Quiet proto-star glints so all 64 wells populate the disc gracefully.
-      pDot(sx, sy, '#a4c4d888');
-    }
-
-    if (w.id === state.focal.wellId || w.id === ui.hoveredWell || w.id === ui.sendFrom) {
-      const b = w.tier >= 5 ? 7 : 6;
-      const col = w.id === ui.sendFrom ? '#ffcf72' : '#fff5cf';
-      pBox(sx - b, sy - b, 2, 1, col); pBox(sx - b, sy - b, 1, 2, col);
-      pBox(sx + b - 1, sy - b, 2, 1, col); pBox(sx + b, sy - b, 1, 2, col);
-      pBox(sx - b, sy + b, 2, 1, col); pBox(sx - b, sy + b - 1, 1, 2, col);
-      pBox(sx + b - 1, sy + b, 2, 1, col); pBox(sx + b, sy + b - 1, 1, 2, col);
+      pDot(sx, sy, i % 5 === 0 ? '#ffe5b0cc' : '#a8d5ffaa');
     }
   }
 
-  if (ui.sendFrom !== null && ui.pointer) {
-    const src = state.wells[ui.sendFrom];
-    if (src) {
-      const [ax, ay] = toPx(src.x, src.y);
-      const bx = (ui.pointer.x / vw) * targetW;
-      const by = (ui.pointer.y / vh) * targetH;
-      pLine(ax, ay, bx, by, '#ffcf72dd', 2);
-      drawSparkle(bx, by, 2, '#fff5cf');
-    }
+  // Luminous layered supernova blast wave!
+  if (st.snBurst > 0) {
+    const bi = st.snCount % 16;
+    const bx = (0.18 + rand(s.seed, bi, 19) * 0.64) * w;
+    const by = (0.2 + rand(s.seed, bi, 41) * 0.6) * h;
+    const prog = (14 - Math.min(14, st.snBurst)) / 14;
+    const rr = 10 + prog * 88;
+    pOval(bx, by, Math.round(28 * (1 - prog * 0.6)), Math.round(24 * (1 - prog * 0.6)), '#ff9d5433');
+    pOval(bx, by, Math.max(2, Math.round(11 * (1 - prog * 0.8))), Math.max(2, Math.round(11 * (1 - prog * 0.8))), '#fff8e0');
+    pRing(bx, by, rr, '#ffd07acc', 2);
+    pRing(bx, by, rr + 4, '#e66c4c99', 3);
+    pRing(bx, by, rr * 0.72, '#8eeaffbb', 3);
   }
-
-  if (isAevum && record.opaqueCmb) {
-    for (let y = 0; y < targetH; y += 2) {
-      for (let x = (y % 4 === 0 ? 0 : 1); x < targetW; x += 2) pDot(x, y, '#0c162444');
-    }
-  }
-
   return hits;
 }
 
-// ---------- VIEW 2: KESTREL-SOUND-GRADE FULL-BLEED PIXEL ISLAND ----------
-function sample8(arr, u, v) {
-  const fx = clamp(u, 0, 1) * 7;
-  const fy = clamp(v, 0, 1) * 7;
-  const x0 = Math.floor(fx);
-  const y0 = Math.floor(fy);
-  const x1 = Math.min(7, x0 + 1);
-  const y1 = Math.min(7, y0 + 1);
-  const tx = fx - x0;
-  const ty = fy - y0;
-  const a = arr[y0 * 8 + x0];
-  const b = arr[y0 * 8 + x1];
-  const c = arr[y1 * 8 + x0];
-  const d = arr[y1 * 8 + x1];
-  return (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty;
+// ---------- ERA 2: DISK (Protoplanetary Accretion Disk & Icy Comets) ----------
+function renderDisk(ctx, vw, vh, w, h, s, st, now) {
+  fillDitherSky(w, h, pRamp(['#050a14', '#0b1424', '#131d2e'], 10), 0.01);
+  for (let i = 0; i < 180; i++) {
+    pDot(rand(i, 23) * w, rand(i, 53) * h, i % 9 === 0 ? '#ffe5b499' : '#9bbbd155');
+  }
+  const cx = Math.round(w / 2);
+  const cy = Math.round(h * 0.49);
+  const tilt = 0.42;
+  const maxR = Math.min(w * 0.42, h * 0.72);
+  const diskPal = pRamp(['#3c2128', '#753930', '#b8683a', '#e8a258', '#ffd98e'], 16);
+  const gapR = (0.34 + (st.orbitAu - 0.8) * 0.25) * maxR;
+  for (let i = 0; i < 1300; i++) {
+    const u = 0.14 + Math.pow(rand(i, 12, 5), 0.78) * 0.86;
+    const r = u * maxR;
+    if (st.diskAccretion > 0.25 && Math.abs(r - gapR) < 6 + st.diskAccretion * 10 && i % 5 !== 0) continue;
+    const ang = rand(i, 29, 8) * Math.PI * 2 + now * (0.28 / (0.25 + u));
+    const heat = clamp((1 - u) * 1.15 - (1 - st.heavyZ) * 0.2);
+    pDot(cx + Math.cos(ang) * r, cy + Math.sin(ang) * r * tilt, diskPal[Math.round(heat * 16)] + (u > 0.78 ? '77' : 'cc'));
+  }
+  for (let i = 0; i < 72; i++) {
+    const a = (i / 72) * Math.PI * 2;
+    pDot(cx + Math.cos(a) * maxR * 0.62, cy + Math.sin(a) * maxR * 0.62 * tilt, '#8ad9ff3a');
+  }
+  const starR = Math.round(10 + st.starMass * 8);
+  const starCore = st.starMass > 1.05 ? '#fff8e2' : st.starMass < 0.92 ? '#ffd28e' : '#ffebb0';
+  pOval(cx, cy, starR + 14, Math.round((starR + 14) * 0.85), '#f59e4c1a');
+  pOval(cx, cy, starR + 6, Math.round((starR + 6) * 0.85), '#ffba6644');
+  pOval(cx, cy, starR, Math.round(starR * 0.88), starCore);
+  pOval(cx, cy, Math.max(3, Math.round(starR * 0.55)), Math.max(3, Math.round(starR * 0.48)), '#ffffff');
+
+  const hits = [];
+  const bodies = [
+    { name: 'inner', r: maxR * 0.24, ang: now * 0.75 + 1.1, size: 3, col: '#b85b3f', hi: '#f2a46d' },
+    { name: 'home',  r: gapR,        ang: now * 0.42 + 0.4, size: Math.round(5 + st.diskAccretion * 3), col: st.water > 0.35 ? '#2b86a8' : '#a84b36', hi: st.water > 0.35 ? '#9cecff' : '#ffb86b' },
+    { name: 'outer', r: maxR * 0.72, ang: now * 0.2 + 2.7,  size: 8, col: '#c9a678', hi: '#f2dfc2' },
+    { name: 'ice',   r: maxR * 0.9,  ang: now * 0.13 + 4.9, size: 5, col: '#5c9eb8', hi: '#c2f0ff' },
+  ];
+  for (const b of bodies) {
+    const px = cx + Math.cos(b.ang) * b.r;
+    const py = cy + Math.sin(b.ang) * b.r * tilt;
+    pOval(px, py, b.size, b.size, b.col);
+    pOval(px - 1, py - 1, Math.max(1, b.size - 2), Math.max(1, b.size - 2), b.hi);
+    if (b.name === 'home') {
+      pRing(px, py, b.size + 4, '#ffcf72bb', 2, now * 0.4);
+      hits.push({ kind: 'proto', x: (px / w) * vw, y: (py / h) * vh, r: 28 });
+    }
+  }
+  const nComets = Math.round(2 + st.cometFlux * 4);
+  for (let i = 0; i < nComets; i++) {
+    const prog = (now * 0.35 + i * 0.31) % 1;
+    const ang0 = i * 1.9 + 0.5;
+    const r = lerp(maxR * 0.98, gapR, prog);
+    const kx = cx + Math.cos(ang0 + prog * 0.4) * r;
+    const ky = cy + Math.sin(ang0 + prog * 0.4) * r * tilt;
+    pLine(kx, ky, kx + Math.cos(ang0) * 14, ky + Math.sin(ang0) * 6, '#9cf0ffaa', 1);
+    pOval(kx, ky, 2, 2, '#eefcff');
+  }
+  return hits;
 }
 
-function moLava(v) {
-  return v > 0.7 ? '#ffd26b' : v > 0.56 ? '#e85d38' : '#4a3d45';
+// ---------- ERA 3: VENTS (Abyssal Cutaway, Swirling Magma & Organic Chimneys) ----------
+function renderVents(ctx, vw, vh, w, h, s, st, now) {
+  fillDitherSky(w, h, pRamp(['#13526c', '#0b364d', '#062033', '#03111f', '#020a14'], 20), 0.02);
+
+  // Shimmering ocean surface strip & smooth gentle underwater light shafts.
+  for (let x = 0; x < w; x += 2) {
+    const wy = 9 + Math.round(Math.sin(x * 0.055 + now * 1.9) * 2);
+    pBox(x, 0, 2, wy, '#2e95ad');
+    pBox(x, wy, 2, 2, '#8ef5ebaa');
+  }
+  for (let i = 0; i < 60; i++) {
+    const sx = (rand(i, 11) * w + Math.sin(now * 0.4 + i) * 8 + w) % w;
+    const sy = (rand(i, 29) * h * 0.72 + now * (4 + (i % 4))) % (h * 0.74);
+    pDot(sx, sy, '#b2e4eb44');
+  }
+
+  // Sculpted seabed crust + organic 2D fbm molten magma chamber (NO barcode stripes!).
+  const floorY = Math.round(h * 0.72);
+  const magmaPal = pRamp(['#231317', '#541e1d', '#9e3824', '#e36e30', '#ffc45e'], 12);
+  for (let y = floorY - 10; y < h; y += 2) {
+    for (let x = 0; x < w; x += 2) {
+      const fy = floorY + Math.round(fbm(x * 0.025, 1.4) * 14) - 6;
+      if (y < fy) continue;
+      const depth = y - fy;
+      if (depth < 6) pBox(x, y, 2, 2, (x + y) % 8 === 0 ? '#4c5960' : '#323f45');
+      else if (depth < 16) {
+        const crack = fbm(x * 0.08, y * 0.08);
+        pBox(x, y, 2, 2, crack > 0.62 - st.coreHeat * 0.14 ? '#9e3a28' : '#212930');
+      } else {
+        const m = clamp(fbm(x * 0.035 + now * 0.08, y * 0.055) * (0.65 + st.coreHeat * 0.55));
+        pBox(x, y, 2, 2, magmaPal[Math.round(m * 12)]);
+      }
+    }
+  }
+
+  // Three organic craggy sulfide hydrothermal chimneys + layered soft billowing plumes!
+  const vents = [
+    { x: Math.round(w * 0.28), tall: 56, base: 20 },
+    { x: Math.round(w * 0.50), tall: 74, base: 24 },
+    { x: Math.round(w * 0.72), tall: 50, base: 18 },
+  ];
+  const hits = [];
+  for (let vi = 0; vi < vents.length; vi++) {
+    const v = vents[vi];
+    const vy = floorY + 2;
+    const plumeCount = Math.round(18 + st.ventFlux * 28);
+    for (let k = 0; k < plumeCount; k++) {
+      const life = (now * (0.38 + st.ventFlux * 0.32) + k * 0.085 + vi * 0.3) % 1;
+      const px = v.x + Math.sin(now * 1.9 + k * 1.3 + vi) * (6 + life * 28);
+      const py = vy - v.tall - life * (h * 0.55);
+      const pr = Math.round(4 + life * 16);
+      const pCol = life < 0.18 ? '#ffcf8044' : life < 0.5 ? '#5edbc928' : '#3d8ea618';
+      pOval(px, py, pr, Math.round(pr * 0.7), pCol);
+    }
+    for (let y = 0; y < v.tall; y += 2) {
+      const u = y / v.tall;
+      const rw = Math.round(lerp(v.base, 6, u) + (fbm(y * 0.12 + vi, vi * 3) - 0.5) * 6);
+      for (let q = -rw; q < rw; q += 2) {
+        const shade = (q / Math.max(1, rw));
+        const n = fbm((v.x + q) * 0.14, (vy - y) * 0.14);
+        const col = shade < -0.25 ? (n > 0.55 ? '#667570' : '#4a5656') : shade > 0.35 ? '#262e33' : '#374245';
+        pBox(v.x + q, vy - y, 2, 2, u > 0.8 && Math.abs(q) < 4 ? '#9ae8d8' : col);
+      }
+    }
+    pOval(v.x, vy - v.tall, 5, 2, st.coreHeat > 0.55 ? '#ffcf72' : '#7ee3cb');
+    hits.push({ kind: 'vent', id: vi, x: (v.x / w) * vw, y: ((vy - v.tall * 0.7) / h) * vh, r: 30 });
+  }
+
+  const nCells = Math.round(st.protocells * 18);
+  for (let i = 0; i < nCells; i++) {
+    const v = vents[i % vents.length];
+    const cy = (floorY - v.tall - ((now * (10 + (i % 5)) + i * 27) % (h * 0.56)));
+    const cx = v.x + Math.sin(now * 1.1 + i * 2.1) * (16 + (i % 4) * 11);
+    pRing(cx, cy, 4, '#7ee3cbcc', 1);
+    pOval(cx, cy, 2, 2, '#1f646b88');
+    pDot(cx + Math.round(Math.cos(now * 4 + i)), cy + Math.round(Math.sin(now * 4 + i)), '#ffe48f');
+    if (i < 6) hits.push({ kind: 'cell', id: i, x: (cx / w) * vw, y: (cy / h) * vh, r: 16 });
+  }
+  return hits;
 }
 
-function renderPixelIsland(canvas, state, cam, ui, nowSec) {
-  const vw0 = canvas.clientWidth || innerWidth;
-  // Match Kestrel Sound's ~576x344 sunlit pixel crispness!
-  const { vw, vh, targetW, targetH } = fitBuffer(canvas, vw0 < 720 ? 1.8 : 2.15);
-  const ctx = canvas.getContext('2d');
-  pxCtx = ctx;
-  ctx.imageSmoothingEnabled = false;
+// ---------- ERA 4: OXYGEN (Organic Stromatolites -> Great Oxidation -> Snowball Earth) ----------
+function renderOxygen(ctx, vw, vh, w, h, s, st, now) {
+  const hz = Math.round(h * 0.48);
+  const methaneSky = ['#5c2f24', '#8f4d30', '#c77c44', '#e8af6d'];
+  const oxygenSky = ['#1c4f82', '#3a84bd', '#79c2e8', '#c8ecfa'];
+  const snowSky = ['#6d8ba3', '#9fbcd1', '#d6e7f2', '#f2f8fc'];
+  const skyRamp = pRamp(
+    methaneSky.map((mc, i) => pMix(pMix(mc, oxygenSky[i], clamp(st.o2 * 1.45)), snowSky[i], clamp(st.iceFrac * 0.85))),
+    14,
+  );
+  fillDitherSky(w, hz, skyRamp, 0.015);
 
-  const w = state.wells[state.focal.wellId];
-  const g = state.focal.grid;
-  const scrambled = state.focal.scrambledCues;
-  const hot = !w.hasRocky || w.temp > 338;
-  const cold = w.hasRocky && w.temp < 255;
-  const autumn = w.reservoir > 0.58 ? clamp((w.reservoir - 0.52) * 2.2) : 0;
+  const sunX = Math.round(w * 0.72);
+  const sunY = Math.round(hz * 0.34);
+  pOval(sunX, sunY, 20, 20, '#fff2c226');
+  pOval(sunX, sunY, 10, 10, st.iceFrac > 0.6 ? '#eef7ff' : '#fff5d1');
 
-  // Smooth Bayer-dithered sunlit sky-sea backdrop (ZERO rigid stripes!).
-  const seaPal = hot
-    ? pRamp(['#3c1e2a', '#5f282f', '#8e3d33', '#bf5e3c'], 16)
+  const seaPal = pRamp(
+    ['#1d5d6b', '#144454', '#0d2d3b', '#081b26'].map((c) => pMix(c, '#2b6f94', st.o2 * 0.45)),
+    12,
+  );
+  for (let y = hz; y < h; y += 2) {
+    pBox(0, y, w, 2, seaPal[Math.round(clamp((y - hz) / (h - hz)) * 12)]);
+  }
+  for (let x = 0; x < w; x += 2) {
+    const sy = hz + Math.round(Math.sin(x * 0.07 + now * 2.1) * 1.2);
+    pBox(x, sy, 2, 2, st.iceFrac > 0.2 ? '#e9f7ff' : '#c4f7ffaa');
+  }
+
+  // Seabed + Banded Iron Formation rust stripes!
+  const bedY = Math.round(h * 0.8);
+  for (let x = 0; x < w; x += 2) {
+    const by = bedY + Math.round(fbm(x * 0.04, 2.2) * 8);
+    pBox(x, by, 2, 4, st.oxidized ? '#7d3a2f' : '#3d4c49');
+    pBox(x, by + 4, 2, 6, '#363b3e');
+    if (st.o2 > 0.15) pBox(x, by + 10, 2, Math.round(st.o2 * 8), '#8f392c');
+    pBox(x, by + 10 + Math.round(st.o2 * 8), 2, h - by, '#23282e');
+  }
+
+  // Rounded organic mossy stromatolite mounds (no zebra stripes!).
+  const hits = [];
+  for (let i = 0; i < 6; i++) {
+    const mx = Math.round((0.14 + i * 0.145) * w);
+    const mh = 18 + (i % 3) * 7;
+    const mr = 14 + (i % 2) * 4;
+    const my = bedY + 3;
+    for (let y = 0; y < mh; y += 2) {
+      const f = y / mh;
+      const rw = Math.round(mr * Math.sqrt(Math.max(0.05, 1 - f * f * 0.92)));
+      for (let q = -rw; q < rw; q += 2) {
+        const light = clamp(0.5 - q / Math.max(1, rw * 1.6) + f * 0.35 + (fbm((mx + q) * 0.15, (my - y) * 0.15) - 0.5) * 0.35);
+        pBox(mx + q, my - y, 2, 2, pMix('#1e4a44', '#7fd18a', light));
+      }
+    }
+    const nB = Math.round(2 + st.o2 * st.photosynthRate * 9);
+    for (let b = 0; b < nB; b++) {
+      const life = (now * 0.45 + b * 0.19 + i * 0.11) % 1;
+      const bx = mx + Math.sin(now * 2.5 + b + i) * 5 + (b - nB / 2) * 2;
+      const by = my - mh - life * (bedY - mh - hz - 2);
+      pRing(bx, by, b % 3 === 0 ? 2 : 1, '#c9fbffdd', 1);
+    }
+    hits.push({ kind: 'strom', id: i, x: (mx / w) * vw, y: ((my - mh / 2) / h) * vh, r: 22 });
+  }
+
+  // Craggy volcanic seamount grounded firmly on the seabed, punching straight through Snowball ice!
+  if (st.snowballActive || st.ashSky > 0.15) {
+    const vx = Math.round(w * 0.49);
+    const vTop = hz - 34;
+    for (let y = bedY + 4; y >= vTop; y -= 2) {
+      const f = (bedY + 4 - y) / (bedY + 4 - vTop);
+      const rw = Math.round(lerp(56, 7, Math.pow(f, 0.85)) + (fbm(y * 0.12, 3) - 0.5) * 6);
+      for (let q = -rw; q < rw; q += 2) {
+        const sub = y > hz;
+        const lit = clamp(0.45 - q / Math.max(1, rw * 1.4));
+        const rock = sub ? pMix('#1a2b36', '#334c57', lit) : pMix('#2a2830', '#5a5054', lit);
+        const col = f > 0.91 && Math.abs(q) < 6 ? '#f0743a' : rock;
+        pBox(vx + q, y, 2, 2, col);
+      }
+    }
+    if (st.ashSky > 0.12) {
+      for (let k = 0; k < 22; k++) {
+        const life = (now * 0.5 + k * 0.06) % 1;
+        pOval(vx + Math.sin(now * 1.8 + k) * (4 + life * 40), vTop - life * 62, Math.round(4 + life * 12), Math.round(3 + life * 7), life < 0.18 ? '#ff9d4a66' : '#4a474e55');
+      }
+    }
+    hits.push({ kind: 'volcano', x: (vx / w) * vw, y: (hz / h) * vh, r: 28 });
+  }
+
+  // Creeping Snowball Earth glaciers with organic jagged undersides!
+  if (st.iceFrac > 0.04) {
+    const reach = Math.round((w * 0.52) * st.iceFrac);
+    const thick = Math.round(6 + st.iceFrac * 20);
+    for (let side of [0, 1]) {
+      const x0 = side === 0 ? 0 : w - reach;
+      for (let x = x0; x < x0 + reach; x += 2) {
+        const keel = thick + Math.round(fbm(x * 0.08, 7) * 7);
+        pBox(x, hz - 3, 2, keel, '#c7e3f0');
+        pBox(x, hz - 5, 2, 5, '#f6fcff');
+        pBox(x, hz + keel - 4, 2, 4, '#6aa6c2');
+      }
+    }
+  }
+  return hits;
+}
+
+// ---------- ERA 5: LIFE (Lush Carboniferous Continent + Coal Seam + Impacts) ----------
+function renderFir(x, y, s, snow = 0) {
+  const p = ['#153e40', '#1e5751', '#257266', '#4a9770', '#92bb64'];
+  pOval(x + 1, y, 5, 1, '#193b3450');
+  pBox(x - 1, y - 8, 2, 9, '#4c332c');
+  const h = 11 + s * 3;
+  for (let j = 0; j < 3; j++) {
+    const r = Math.max(2, 4 + s - j);
+    const b = y - 2 - j * 3;
+    const t = b - Math.round(h * 0.45);
+    for (let k = b; k >= t; k--) {
+      const w = Math.round(r * ((k - t) / Math.max(1, b - t)) ** 1.15);
+      pBox(x - w, k, w * 2 + 1, 1, k === b ? p[0] : p[1]);
+      if (w > 0) pBox(x - w, k, w, 1, p[2]);
+      if (snow > 0.4 && k <= t + 1) pBox(x - w, k, w + 1, 1, '#fffbe6');
+    }
+  }
+}
+
+function renderBroadleaf(x, y, s) {
+  const r = 3 + s;
+  pOval(x + 1, y, r, 1, '#1f3a2650');
+  pBox(x - 1, y - 6, 2, 7, '#573d2c');
+  pOval(x, y - 6, r, r - 1, '#22523e');
+  pOval(x - 1, y - 7, Math.max(1, r - 1), Math.max(1, r - 2), '#488d4e');
+  pDot(x - 2, y - 8, '#a0d163');
+}
+
+function renderLife(ctx, vw, vh, w, h, s, st, now) {
+  const smoky = st.ashSky > 0.22;
+  const cold = st.iceFrac > 0.45;
+  const seaPal = smoky
+    ? pRamp(['#2c2a2e', '#453e3d', '#615049', '#7d6250'], 14)
     : cold
-      ? pRamp(['#13263a', '#1e3c57', '#2f5d78', '#518aa3'], 16)
-      : scrambled
-        ? pRamp(['#23333c', '#334852', '#47616b', '#5d7a82'], 16)
-        : pRamp(['#18667d', '#218194', '#2ea1a8', '#52c4bd'], 16);
-  for (let y = 0; y < targetH; y += 2) {
-    const f = y / targetH;
-    for (let x = 0; x < targetW; x += 2) {
-      const bayer = (BAYER4[((x >> 1) & 3) + (((y >> 1) & 3) << 2)] / 16 - 0.5) * 0.14;
-      const idx = Math.round(clamp(f * 0.92 + Math.sin(x * 0.015) * 0.04 + bayer) * 16);
-      pBox(x, y, 2, 2, seaPal[idx]);
-    }
-  }
-  // Sparkling sunlit water flecks (or drifting polar stars/aurora on cold worlds).
-  for (let i = 0; i < 190; i++) {
-    const wx = (rand(i, 31) * targetW + Math.sin(nowSec * 0.65 + i) * 5 + targetW) % targetW;
-    const wy = rand(i, 59) * targetH;
-    if (cold && wy < targetH * 0.25 && i % 3 === 0) {
-      pDot(wx, wy, Math.sin(nowSec * 2 + i) > 0.2 ? '#e9f7ffbb' : '#8fd8ff66');
-    } else {
-      const col = hot ? '#ffa86644' : cold ? '#c4ecff44' : '#d2fff566';
-      pBox(wx, wy, 2 + (i % 4), 1, col);
-    }
-  }
-  // Soft aurora ribbons on icy worlds.
-  if (cold) {
-    for (let x = 0; x < targetW; x += 3) {
-      const ay = 26 + Math.sin(x * 0.02 + nowSec * 0.4) * 10;
-      pBox(x, ay, 3, 6, '#7ee3cb1e');
-      pBox(x, ay + 6, 3, 4, '#6aa9ff16');
-    }
-  }
-  // Gentle birds over living worlds.
-  if (w.hasSolvent && w.tier >= 2) {
-    for (let i = 0; i < 5; i++) {
-      const bx = ((targetW * 0.5 + nowSec * (8 + i * 1.2) + i * 32) % (targetW + 30)) - 15;
-      const by = targetH * 0.14 + Math.sin(nowSec * 0.9 + i * 1.4) * 8 + i * 5;
-      drawBird(bx, by, nowSec * 5 + i * 2);
-    }
+      ? pRamp(['#234057', '#35607c', '#5386a1', '#88b8cc'], 14)
+      : pRamp(['#17657d', '#218194', '#2ea1a8', '#52c4bd'], 14);
+  fillDitherSky(w, h, seaPal, 0.02);
+
+  for (let i = 0; i < 120; i++) {
+    pBox((rand(i, 31) * w + Math.sin(now * 0.6 + i) * 4 + w) % w, rand(i, 59) * h, 2 + (i % 3), 1, smoky ? '#f5b57d33' : '#d2fff555');
   }
 
-  // Build crisp 32x32 island heightfield blending real 8x8 basin data with alpine peaks + pass fjord!
-  const M = 32;
-  const cx = Math.round(targetW / 2 + cam.panX * 0.45);
-  const stepX = (vw0 < 720 ? 5.2 : 6.4) * cam.zoom;
+  const M = 28;
+  const stepX = vw < 720 ? 5.6 : 6.6;
   const stepY = stepX * 0.5;
-  const diamR = Math.max(3, Math.round(stepY));
-  const cy = Math.round(targetH * 0.49 - (M - 1) * stepY * 0.96 + cam.panY * 0.45);
-  const hScale = 5.4 * cam.zoom;
+  const diamR = Math.max(3, Math.round(stepY) + 1); // +1 overlap eliminates hairline gaps!
+  const cx = Math.round(w / 2);
+  const cy = Math.round(h * 0.49 - (M - 1) * stepY * 0.94);
+  const hScale = 4.6;
+  const g = s.focal.grid;
+  const openPass = g.barrierOpen;
 
   const Z = new Float32Array(M * M);
-  const M_MOIST = new Float32Array(M * M);
-  const M_FOOD = new Float32Array(M * M);
   const SEAM = new Uint8Array(M * M);
-  const COAST = new Uint8Array(M * M);
-
   for (let iy = 0; iy < M; iy++) {
     for (let ix = 0; ix < M; ix++) {
       const k = iy * M + ix;
       const u = ix / (M - 1);
       const v = iy / (M - 1);
       const edge = Math.min(ix, iy, M - 1 - ix, M - 1 - iy);
-      const islandMask = clamp((edge - 0.6) / 3.2);
-      // Sculpted twin-peak island framing lush green meadows and a scenic central pass.
-      const westRidge = Math.exp(-(((u - 0.25) / 0.17) ** 2) - ((v - 0.31) / 0.20) ** 2) * 2.85;
-      const eastRidge = Math.exp(-(((u - 0.74) / 0.18) ** 2) - ((v - 0.34) / 0.21) ** 2) * 2.35;
-      const meadowBase = Math.exp(-(((u - 0.5) / 0.45) ** 2) - ((v - 0.56) / 0.39) ** 2) * 1.15;
-      const kernelZ = sample8(g.z, u, v) * 0.38;
-      const detail = (fbm(u * 5.2 + w.id * 0.7, v * 5.2) - 0.48) * 1.1;
-      // Crisp central pass running down u ≈ 0.50 (matching kernel west/east split!).
-      const passDist = Math.abs(u - 0.5 + Math.sin(v * 6 + w.id) * 0.03);
+      const mask = clamp((edge - 0.5) / 3);
+      const r1 = Math.exp(-(((u - 0.25) / 0.19) ** 2) - ((v - 0.32) / 0.22) ** 2) * 2.8;
+      const r2 = Math.exp(-(((u - 0.74) / 0.20) ** 2) - ((v - 0.34) / 0.22) ** 2) * 2.2;
+      const base = Math.exp(-(((u - 0.5) / 0.45) ** 2) - ((v - 0.56) / 0.39) ** 2) * 1.15;
+      const passDist = Math.abs(u - 0.5 + Math.sin(v * 6) * 0.03);
       const inPass = passDist < 0.068;
-      const nearPass = passDist < 0.105;
       SEAM[k] = inPass ? 1 : 0;
-
-      // Carve bays at north & south ends of the pass; flood whole pass when barrier is severed!
-      const bayCarve = (!g.barrierOpen && nearPass)
-        ? 4.2
-        : inPass
-          ? (v < 0.22 || v > 0.74 ? 2.4 : 0.65)
-          : 0;
-      let rawZ = (kernelZ + westRidge + eastRidge + meadowBase + detail) * islandMask - bayCarve;
-      if (cold) rawZ += Math.max(0, fbm(u * 7.5 + 2, v * 7.5) - 0.44) * 2.2 * islandMask;
-      if (hot) rawZ += Math.max(0, fbm(u * 6.5 + 5, v * 6.5) - 0.4) * 2.2 * islandMask;
-      if (edge <= 1) rawZ = -0.35;
-      Z[k] = rawZ;
-      M_MOIST[k] = sample8(g.moist, u, v);
-      M_FOOD[k] = sample8(g.food, u, v);
-      COAST[k] = rawZ > 0.22 ? 1 : 0;
+      const cut = !openPass && passDist < 0.105 ? 4.2 : inPass ? (v < 0.22 || v > 0.74 ? 2.4 : 0.55) : 0;
+      Z[k] = edge <= 1 ? -0.35 : (r1 + r2 + base + (fbm(u * 5.2 + 2, v * 5.2) - 0.48)) * mask - cut;
     }
   }
-
   const proj = (ix, iy, z) => [cx + (ix - iy) * stepX, cy + (ix + iy) * stepY - Math.max(0, z) * hScale];
-  const props = []; // Depth-sorted trees, cottages, boulders, spire, and creatures!
+  const coalThick = Math.round(st.coal * 6);
   const seamMid = [];
+  const props = [];
   const hits = [];
-  const toScreen = (px, py) => [(px / targetW) * vw, (py / targetH) * vh];
 
   for (let d = 0; d < M * 2 - 1; d++) {
     for (let ix = 0; ix < M; ix++) {
@@ -736,233 +570,265 @@ function renderPixelIsland(canvas, state, cam, ui, nowSec) {
       if (iy < 0 || iy >= M) continue;
       const k = iy * M + ix;
       const z = Z[k];
-      const moist = M_MOIST[k];
-      const food = M_FOOD[k];
-      const isPass = SEAM[k] === 1;
-      const u = ix / (M - 1);
-      const v = iy / (M - 1);
       const [px, py] = proj(ix, iy, z);
       const isBorder = ix === M - 1 || iy === M - 1;
 
-      // Stratified geological cutaway block matching Kestrel Sound.
       if (isBorder) {
-        const drop = Math.round(18 * cam.zoom);
         const half = Math.ceil(stepX);
         for (let q = -half; q < half; q++) {
           const right = q >= 0;
-          const base = py + diamR - 1 - Math.floor(Math.abs(q + 0.5) / 2);
-          for (let h = 0; h <= drop; h++) {
+          const base = py + diamR - 2 - Math.floor(Math.abs(q + 0.5) / 2);
+          for (let hy = 0; hy <= 20; hy++) {
             let c;
-            if (hot) c = h < 3 ? (right ? '#7e3128' : '#a84734') : h < 8 ? (right ? '#4e3536' : '#6e4944') : (right ? '#312329' : '#432f33');
-            else if (cold) c = h < 3 ? (right ? '#3c7794' : '#5aa0b8') : h < 8 ? (right ? '#284a61' : '#3a667d') : (right ? '#303b4a' : '#445261');
-            else {
-              c = h < 2 ? (right ? '#328c99' : '#50b4b1')
-                : h < 5 ? (right ? '#247789' : '#2a939d')
-                  : h < 9 ? (right ? '#216476' : '#277e8d')
-                    : h < 12 ? (right ? '#493e40' : '#6a5950')
-                      : h < 15 ? (w.reservoir > 0.3 ? (right ? '#a37148' : '#c9945f') : (right ? '#89664f' : '#ad8966'))
-                        : (right ? '#473c3f' : '#624d47');
-            }
-            pDot(px + q, base + h, c);
+            if (hy < 4) c = right ? '#26788a' : '#3ea4a8';
+            else if (hy < 7) c = right ? '#7d5f47' : '#a8825d';
+            else if (coalThick > 0 && hy >= 9 && hy < 9 + coalThick) c = right ? '#14161b' : '#282b33';
+            else if (st.scars.some((sc) => sc.kind === 'impact') && hy === 8) c = '#9e4b3a';
+            else c = right ? '#473e3e' : '#63534d';
+            pDot(px + q, base + hy, c);
           }
+        }
+        if (coalThick > 1 && iy === M - 1 && ix === 14) {
+          hits.push({ kind: 'coal', x: (px / w) * vw, y: ((py + 12) / h) * vh, r: 28 });
         }
       }
 
-      // Directional sunlight slope shading.
-      const zE = ix < M - 1 ? Z[k + 1] : z;
-      const zS = iy < M - 1 ? Z[k + M] : z;
-      const shade = clamp((zE - zS) * 0.32, -0.32, 0.32);
-
-      // Terrain color palette strictly anchored to live physics!
       let topC;
-      if (z <= 0.22) {
-        const shim = 0.5 + 0.5 * Math.sin(nowSec * 2.5 + ix * 0.6 + iy * 0.5);
-        if (hot) topC = pMix('#853227', '#ff8c42', shim * 0.45);
-        else if (cold) topC = pMix('#356c8a', '#7dc7de', shim * 0.35);
-        else if (!g.barrierOpen && isPass) topC = shim > 0.6 ? '#76f2df' : '#2fa6b5';
-        else topC = pMix('#2f9ca8', '#6ce0d2', shim * 0.28 + (rand(ix, iy, 2) > 0.85 ? 0.25 : 0));
-      } else if (hot) {
-        const lf = fbm(u * 9, v * 9 + nowSec * 0.14);
-        topC = z > 2.2 ? pMix('#463a40', '#705e60', clamp(0.5 - shade)) : moLava(lf);
-      } else if (cold) {
-        topC = z > 2.6 ? '#f4fbff' : z > 1.3 ? pMix('#83b2c9', '#d2ebf5', clamp(0.5 - shade)) : pMix('#4c7c96', '#76abc2', clamp(0.5 - shade));
-      } else {
-        const sand = z < 0.65;
-        const rock = z > 2.25;
-        const snow = z > 3.05;
-        if (snow) topC = pMix('#ddebe9', '#fffce8', clamp(0.62 - shade));
-        else if (rock) topC = pMix('#808880', '#c9c7b7', clamp(0.55 - shade));
-        else if (sand) topC = pMix('#dab872', '#f5e1a8', clamp(0.55 - shade));
-        else {
-          const lush = pMix('#98be62', '#4c9858', clamp(food * 0.7 + moist * 0.42));
-          topC = autumn > 0.1 ? pMix(lush, '#d1984d', autumn * 0.55) : lush;
-          topC = shade < 0 ? pMix(topC, '#e8eea0', -shade * 0.55) : pMix(topC, '#295742', shade * 0.72);
-        }
-      }
+      if (z <= 0.22) topC = cold ? '#84b9d1' : pMix('#2f9ca8', '#6ce0d2', 0.2 + 0.2 * Math.sin(now * 2 + ix));
+      else if (cold || z > 2.95) topC = '#eef7f7';
+      else if (z > 2.15) topC = '#969c92';
+      else if (z < 0.62) topC = '#e9cb84';
+      else topC = smoky ? '#736552' : pMix('#8fbc5b', '#398451', clamp(st.canopy * 0.9 + 0.15));
 
-      // Bioluminescent jade RAF pools in damp lowlands when chemistry closes!
-      if (w.rafClosed && w.hasSolvent && !hot && !cold && z > 0.24 && z < 1.15 && moist > 0.48 && rand(ix, iy, w.id) > 0.72) {
-        topC = Math.sin(nowSec * 3 + ix + iy) > 0 ? '#76ffe3' : '#2dc2b3';
-        const [tx, ty] = toScreen(px, py);
-        hits.push({ kind: 'pool', x: tx, y: ty, r: 16 });
-      }
-
-      // Draw soil/stone/snow cliff risers cleanly ONLY on exposed SW/SE faces BEFORE top diamond!
-      const zFaceS = iy < M - 1 ? Math.max(0, Z[k + M]) : 0;
-      const zFaceE = ix < M - 1 ? Math.max(0, Z[k + 1]) : 0;
-      const half = Math.ceil(stepX);
       if (!isBorder && z > 0.2) {
-        const isSnowTop = !hot && !cold && z > 3.05;
-        const isRockTop = !hot && !cold && z > 2.25;
-        const leftCol = hot ? '#6b4744' : cold ? (z > 2.6 ? '#b8d7e6' : '#6390ab') : isSnowTop ? '#c9dbdb' : isRockTop ? '#8f9691' : '#b2875b';
-        const rightCol = hot ? '#402c30' : cold ? (z > 2.6 ? '#85aac0' : '#40657d') : isSnowTop ? '#97b2b5' : isRockTop ? '#606b6b' : '#78573f';
-        if (z > zFaceS + 0.12) {
-          const chS = Math.min(20, Math.ceil((z - zFaceS) * hScale + 3));
-          for (let q = -half; q < 0; q++) {
-            const topY = py + diamR - Math.floor(Math.abs(q + 0.5) / 2) - 1;
-            pBox(px + q, topY, 1, chS, leftCol);
-          }
-        }
-        if (z > zFaceE + 0.12) {
-          const chE = Math.min(20, Math.ceil((z - zFaceE) * hScale + 3));
-          for (let q = 0; q < half; q++) {
-            const topY = py + diamR - Math.floor(Math.abs(q + 0.5) / 2) - 1;
-            pBox(px + q, topY, 1, chE, rightCol);
-          }
-        }
+        const half = Math.ceil(stepX);
+        const zS = iy < M - 1 ? Math.max(0, Z[k + M]) : 0;
+        const zE = ix < M - 1 ? Math.max(0, Z[k + 1]) : 0;
+        if (z > zS + 0.12) for (let q = -half; q < 0; q++) pBox(px + q, py + diamR - Math.floor(Math.abs(q + 0.5) / 2) - 2, 1, Math.ceil((z - zS) * hScale + 4), z > 2.95 ? '#c4d8d8' : '#a88158');
+        if (z > zE + 0.12) for (let q = 0; q < half; q++) pBox(px + q, py + diamR - Math.floor(Math.abs(q + 0.5) / 2) - 2, 1, Math.ceil((z - zE) * hScale + 4), z > 2.95 ? '#96aeb2' : '#73543d');
       }
-
       pDiamond(px, py, diamR, topC);
 
-      // Coastal white foam flecks along water edges.
-      if (z <= 0.22 && (ix > 0 && COAST[k - 1] || iy > 0 && COAST[k - M] || ix < M - 1 && COAST[k + 1] || iy < M - 1 && COAST[k + M])) {
-        if (Math.sin(nowSec * 2.8 + ix * 1.1 + iy * 0.7) > -0.25 && !hot) {
-          pBox(px - 2, py, 3, 1, cold ? '#eef9ffaa' : '#eafff9cc');
-        }
-      }
+      if (SEAM[k] && iy > 6 && iy < M - 6) seamMid.push([px, py]);
+      if (iy === 13 && SEAM[k] && z > 0.1 && openPass) pBox(px - 5, py - 1, 10, 2, '#9e6b43');
 
-      if (isPass && iy > 6 && iy < M - 7) seamMid.push([px, py, z]);
-
-      // Wooden bridge connecting east/west halves when open; two shoreline beacons when severed!
-      if (iy === 15 && isPass && z > 0.1 && g.barrierOpen && w.tier >= 4) {
-        pBox(px - 5, py - 1, 10, 2, '#9e6b43');
-        pBox(px - 5, py - 2, 10, 1, '#e8c488');
+      if (!SEAM[k] && z > 0.7 && z < 2.9 && st.canopy > 0.12 && rand(ix, iy, 5) > 0.93 - st.canopy * 0.34) {
+        if (z > 1.75) props.push({ y: py, fn: () => renderFir(px, py - 1, rand(ix, iy, 3) > 0.5 ? 1 : 0, cold || z > 2.45 ? 0.6 : 0) });
+        else props.push({ y: py, fn: () => renderBroadleaf(px, py - 1, rand(ix, iy, 7) > 0.5 ? 1 : 0) });
       }
-      if (!g.barrierOpen && iy === 15 && (ix === 12 || ix === 20) && z > 0.15) {
-        props.push({ y: py + 4, fn: () => { pBox(px - 2, py - 9, 5, 9, '#9e322a'); pBox(px - 2, py - 9, 5, 2, '#e2745e'); pBox(px - 1, py - 11, 3, 2, '#ffe98a'); } });
-      }
-
-      // Queue depth-sorted trees, wildflowers, rocks, and cottages!
-      if (!hot && !cold && w.hasSolvent && z > 0.72 && !isPass) {
-        const r1 = rand(ix, iy, w.id + 5);
-        if (z > 1.75 && z < 3.45 && r1 > 0.76) {
-          props.push({ y: py, fn: () => drawFir(px, py - 1, Math.floor(rand(ix, iy, 3) * 2), z > 2.9 ? 0.65 : 0, rand(ix, iy, 9)) });
-        } else if (z > 0.85 && z <= 1.75 && food > 0.25 && r1 > 0.79) {
-          props.push({ y: py, fn: () => drawShrub(px, py - 1, Math.floor(rand(ix, iy, 4) * 2), rand(ix, iy, 11), autumn) });
-        } else if (r1 > 0.66 && r1 <= 0.71 && z > 0.8 && z < 2.2) {
-          props.push({ y: py, fn: () => drawHerbs(px, py, rand(ix, iy, 14)) });
-        } else if (r1 > 0.62 && r1 <= 0.65 && z > 1.1) {
-          props.push({ y: py, fn: () => drawRock(px, py, 2 + (ix % 2), false) });
-        }
-        // Cozy lit cottages tucked into sunny clearings!
-        if (w.tier >= 5 && z > 0.8 && z < 2.1 && rand(ix, iy, w.id + 77) > 0.962) {
-          const lit = w.knowledge >= 2;
-          props.push({ y: py + 1, fn: () => drawCottage(px, py - 1, Math.floor(w.knowledge / 4), lit, nowSec + ix) });
-          const [cxS, cyS] = toScreen(px, py - 4);
-          hits.push({ kind: 'cottage', x: cxS, y: cyS, r: 18 });
-        }
-      } else if (cold && z > 0.65 && !isPass && rand(ix, iy, w.id + 33) > 0.92) {
-        props.push({ y: py, fn: () => drawRock(px, py, 2 + (iy % 2), true) });
+      if (!SEAM[k] && z > 0.7 && z < 1.8 && st.fauna > 0.15 && rand(ix, iy, 89) > 0.955) {
+        const hop = Math.sin(now * 3.5 + ix + iy) > 0.75 ? 1 : 0;
+        props.push({
+          y: py + 1,
+          fn: () => {
+            pBox(px - 2, py - 2 - hop, 4, 2, '#69442c');
+            pDot(px + 2, py - 3 - hop, '#a1704d');
+            pDot(px - 2, py - hop, '#332218');
+            pDot(px + 1, py - hop, '#332218');
+          },
+        });
+        hits.push({ kind: 'fauna', x: (px / w) * vw, y: (py / h) * vh, r: 16 });
       }
     }
   }
-
-  // Tier-6 brass launch spire on the western alpine ridge + rising rocket!
-  if (w.tier >= 6) {
-    const sxI = 9;
-    const syI = 9;
-    const [sx, sy] = proj(sxI, syI, Math.max(0.5, Z[syI * M + sxI]));
-    const [spx, spy] = toScreen(sx, sy - 9);
-    hits.push({ kind: 'spire', x: spx, y: spy, r: 22 });
-    props.push({
-      y: sy + 2,
-      fn: () => {
-        drawSpire(sx, sy - 2, nowSec);
-        const rPhase = (nowSec * 0.24) % 1;
-        if (rPhase < 0.72) {
-          const rx = sx + rPhase * 16;
-          const ry = sy - 22 - rPhase * rPhase * 150;
-          if (ry > -10) {
-            pBox(rx - 1, ry - 2, 2, 4, '#fff8de');
-            pDot(rx, ry + 3, '#ff9848');
-            if (Math.sin(nowSec * 40 + rPhase * 100) > -0.2) pDot(rx - 1, ry + 5, '#ffd77888');
-          }
-        }
-      },
-    });
-  }
-
-  // Place live cooperators/raiders STRICTLY on dry inland tiles (capped at 16 for clean readability!).
-  const visibleComps = state.focal.compartments.slice(0, 16);
-  for (const c of visibleComps) {
-    const gx = (c.cell % 8) / 7;
-    const gy = ((c.cell / 8) | 0) / 7;
-    let ix = clamp(Math.round(5 + gx * (M - 11)), 4, M - 5);
-    const iy = clamp(Math.round(5 + gy * (M - 11)), 4, M - 5);
-    let cz = Z[iy * M + ix];
-    if (cz <= 0.35 || SEAM[iy * M + ix]) {
-      // Shift inland onto a solid meadow/ridge tile away from the water channel.
-      const step = ix < M / 2 ? -1 : 1;
-      let found = false;
-      for (let d = 1; d <= 6; d++) {
-        const tx = clamp(ix + step * d, 4, M - 5);
-        if (Z[iy * M + tx] > 0.45 && !SEAM[iy * M + tx]) {
-          ix = tx;
-          cz = Z[iy * M + tx];
-          found = true;
-          break;
-        }
-      }
-      if (!found) continue;
-    }
-    const [px, py] = proj(ix, iy, cz);
-    const hop = Math.sin(nowSec * 4.5 + c.id * 1.7) > 0.85 ? 1 : 0;
-    const blink = Math.sin(nowSec * 1.8 + c.id * 7) > 0.96;
-    props.push({
-      y: py + 1.5,
-      fn: () => {
-        drawPika(px, py, clamp(c.energy / 1.1), Boolean(c.coop), c.id % 2 === 0, hop, blink);
-        if (c.memBits > 0) {
-          const my = py - 15 - Math.round(Math.sin(nowSec * 3 + c.id));
-          pDot(px, my, scrambled ? '#f06e5c' : '#ffcf72');
-        }
-      },
-    });
-    hits.push({ kind: 'comp', id: c.id, x: (px / targetW) * vw, y: ((py - 5) / targetH) * vh, r: 16 });
-  }
-
   props.sort((a, b) => a.y - b.y);
   for (const pr of props) pr.fn();
-
-  // Clickable central pass seam!
   if (seamMid.length) {
     const mid = seamMid[Math.floor(seamMid.length / 2)];
-    hits.push({ kind: 'pass', x: (mid[0] / targetW) * vw, y: (mid[1] / targetH) * vh, r: 36 });
+    hits.push({ kind: 'pass', x: (mid[0] / w) * vw, y: (mid[1] / h) * vh, r: 34 });
   }
-
-  if (hot) {
-    for (let i = 0; i < 26; i++) {
-      const ex = rand(i, 4) * targetW;
-      const ey = targetH - ((nowSec * 18 + i * 29) % targetH);
-      pDot(ex, ey, i % 2 ? '#ffb95e' : '#f06e5c');
-    }
-  } else if (cold) {
-    for (let i = 0; i < 34; i++) {
-      const sx = (rand(i, 8) * targetW + nowSec * 6) % targetW;
-      const sy = (nowSec * 14 + i * 31) % targetH;
-      pDot(sx, sy, '#eef7ffaa');
-    }
+  if (smoky || cold) {
+    for (let i = 0; i < 42; i++) pDot((rand(i, 12) * w + now * 12) % w, (rand(i, 18) * h + now * 18) % h, smoky ? '#c4a488aa' : '#f0f8ffcc');
   }
-
   return hits;
+}
+
+// ---------- ERA 6: LIGHTS (Crisp 1px Rotating 3D Night-Side Pixel Globe!) ----------
+function renderLights(ctx, vw, vh, w, h, s, st, now) {
+  fillDitherSky(w, h, pRamp(['#040710', '#070f1e', '#0d192c'], 10), 0.01);
+  for (let i = 0; i < 240; i++) {
+    pDot(rand(i, 17) * w, rand(i, 43) * h, i % 10 === 0 ? '#ffe7b3aa' : i % 4 === 0 ? '#b7e5ff88' : '#7b99b555');
+  }
+
+  const cx = Math.round(w / 2);
+  const cy = Math.round(h * 0.47);
+  const R = Math.round(Math.min(w, h) * 0.34);
+  const spin = now * 0.14;
+  const smog = clamp((st.co2 - 0.55) / 1.1);
+  const rimCol = pMix('#64c8ff', '#eb8d44', smog);
+  pOval(cx, cy, R + 9, R + 9, rimCol + '14');
+  pOval(cx, cy, R + 4, R + 4, rimCol + '28');
+
+  const sunX = -0.82;
+  const sunY = -0.22;
+  const sunZ = 0.52;
+  for (let dy = -R; dy <= R; dy++) {
+    for (let dx = -R; dx <= R; dx++) {
+      const r2 = dx * dx + dy * dy;
+      if (r2 > R * R) continue;
+      const nx = dx / R;
+      const ny = dy / R;
+      const nz = Math.sqrt(Math.max(0, 1 - nx * nx - ny * ny));
+      const lon = Math.atan2(nx, nz) + spin;
+      const lat = Math.asin(clamp(ny, -1, 1));
+      const elev = fbm(Math.cos(lon) * 1.45 + 3.2, Math.sin(lon) * 1.45 + lat * 2.1 + 1.7);
+      const isIce = Math.abs(lat) > 1.24 - st.iceFrac * 1.2;
+      const isLand = elev > 0.52;
+      const dotSun = nx * sunX + ny * sunY + nz * sunZ;
+      const lit = clamp((dotSun + 0.14) / 0.58);
+      const limb = Math.pow(1 - nz, 3);
+
+      let col;
+      if (isIce) col = pMix('#15283b', '#eef8fc', lit);
+      else if (isLand) {
+        const day = elev > 0.68 ? '#9c9e8d' : '#4a8e58';
+        col = pMix('#08131d', smog > 0.45 ? pMix(day, '#a88459', 0.4) : day, lit);
+      } else {
+        col = pMix('#050b16', '#1f70a1', lit);
+      }
+      // Subtle translucent blue/amber atmospheric scattering along the curved edge!
+      if (limb > 0.35 && lit > 0.1) col = pMix(col, rimCol, limb * lit * 0.55);
+
+      // Pinpoint constellation city lights on night-side coastlines!
+      if (dotSun < 0.08 && isLand && !isIce && st.pop > 0.05) {
+        const coast = elev < 0.585 ? 1 : 0.45;
+        const westHalf = Math.sin(lon) < 0;
+        const active = st.gridLinked || westHalf ? st.pop : st.pop * 0.25;
+        const city = vNoise(lon * 16, lat * 16) * coast;
+        if (city > 0.62 - active * 0.24 && rand(dx, dy, 9) > 0.42) {
+          col = st.solarShare > 0.62 ? '#fff6d6' : '#ffbf5e';
+        }
+      }
+      if (lit > 0.25 && fbm(lon * 2.4 - now * 0.04, lat * 3.1) > 0.7) {
+        col = pMix(col, smog > 0.5 ? '#edd7b8' : '#ebf7fc', 0.42 * lit);
+      }
+      pDot(cx + dx, cy + dy, col);
+    }
+  }
+  if (st.solarShare > 0.42) {
+    const nSat = Math.round(st.solarShare * 10);
+    for (let i = 0; i < nSat; i++) {
+      const a = now * 0.55 + (i / nSat) * Math.PI * 2;
+      pDot(cx + Math.cos(a) * (R + 10), cy + Math.sin(a) * (R * 0.34 + 6), '#9ef5ff');
+    }
+  }
+  return [{ kind: 'globe', x: (cx / w) * vw, y: (cy / h) * vh, r: (R / w) * vw + 14 }];
+}
+
+// ---------- ERA 7: APEX (3D Hero Planet + Symmetrical Orbital Ring + Local Stars) ----------
+function renderApex(ctx, vw, vh, w, h, s, record, ui, st, now) {
+  fillDitherSky(w, h, pRamp(['#040812', '#091426', '#0e2036'], 14), 0.015);
+  for (let i = 0; i < 240; i++) {
+    pDot(rand(i, 19) * w, rand(i, 41) * h, i % 11 === 0 ? '#ffe6a8aa' : i % 6 === 0 ? '#b7e9ff88' : '#6f8ea84c');
+  }
+
+  const cx = Math.round(w / 2);
+  const cy = Math.round(h * 0.48);
+  const Rmax = Math.min(w, h) * 0.44;
+  const dead = st.outcome === 'snowball' || st.outcome === 'greenhouse' || st.outcome === 'overshoot' || st.outcome === 'impact';
+  const isAevum = ui.lens === 'aevum' && record;
+
+  const hits = [];
+  for (const wl of s.wells) {
+    const sx = cx + (wl.x / 16.5) * Rmax * 1.15;
+    const sy = cy + (wl.y / 16.5) * Rmax * 0.85;
+    if (sx < 14 || sx > w - 14 || sy < 14 || sy > h - 14 || Math.hypot(sx - cx, sy - cy) < 58) continue;
+    const obs = isAevum ? record.visibleWells[wl.id] : null;
+    hits.push({ kind: 'well', id: wl.id, x: (sx / w) * vw, y: (sy / h) * vh, r: 16 });
+    if (obs && !obs.detectedLive) {
+      if (obs.fossilTrace) drawSparkle(sx, sy, 1, '#ffcf7288');
+      else pDot(sx, sy, '#5b768c55');
+      continue;
+    }
+    if (wl.tier >= 5 && !dead) drawSparkle(sx, sy, 2, '#9cf5dfbb');
+    else if (wl.tier >= 2) pOval(sx, sy, 1, 1, '#78d4a4aa');
+    else pDot(sx, sy, '#b2cfe077');
+  }
+
+  if (isAevum) pRing(cx, cy, Math.min(Rmax * 1.12, (record.horizonKpc / 16.5) * Rmax), '#ffcf7266', 3, now * 0.04);
+
+  if (!dead && !isAevum) {
+    for (const f of s.inFlight.slice(0, 12)) {
+      const a = s.wells[f.from];
+      const b = s.wells[f.to];
+      if (!a || !b) continue;
+      const ax = cx + (a.x / 16.5) * Rmax * 1.15;
+      const ay = cy + (a.y / 16.5) * Rmax * 0.85;
+      const bx = cx + (b.x / 16.5) * Rmax * 1.15;
+      const by = cy + (b.y / 16.5) * Rmax * 0.85;
+      const u = clamp((s.tick - f.departT) / Math.max(1, f.arriveT - f.departT));
+      pLine(ax, ay, lerp(ax, bx, u), lerp(ay, by, u), '#ffcf7288', 2);
+      pDot(lerp(ax, bx, u), lerp(ay, by, u), '#fff9de');
+    }
+  }
+
+  // Symmetrical rotating golden orbital ring + crisp 3D hero globe!
+  const pR = 34;
+  const rx = pR + 24;
+  const ry = Math.round(rx * 0.34);
+  if (!dead) {
+    for (let i = 0; i < 96; i++) {
+      const a = (i / 96) * Math.PI * 2 + now * 0.16;
+      if (Math.sin(a) < 0) {
+        const built = (i % 12) / 12 < clamp(0.35 + st.ringBuilt * 0.65);
+        pDot(cx + Math.cos(a) * rx, cy + Math.sin(a) * ry, built ? '#f2bc64' : '#ffffff30');
+      }
+    }
+  }
+
+  // 3D hero marble shading matching the actual outcome!
+  pOval(cx, cy, pR + 5, pR + 5, dead ? '#3d4c5c18' : '#58c0ff24');
+  for (let dy = -pR; dy <= pR; dy++) {
+    for (let dx = -pR; dx <= pR; dx++) {
+      if (dx * dx + dy * dy > pR * pR) continue;
+      const nx = dx / pR;
+      const ny = dy / pR;
+      const nz = Math.sqrt(Math.max(0, 1 - nx * nx - ny * ny));
+      const lon = Math.atan2(nx, nz) + now * 0.1;
+      const lat = Math.asin(clamp(ny, -1, 1));
+      const lit = clamp((nx * -0.78 + ny * -0.22 + nz * 0.58 + 0.14) / 0.58);
+      const elev = fbm(Math.cos(lon) * 1.6 + 2, Math.sin(lon) * 1.6 + lat * 2);
+      let col;
+      if (st.outcome === 'snowball') col = pMix('#1e3242', '#e9f6fc', lit);
+      else if (st.outcome === 'greenhouse') col = pMix('#2c1812', elev > 0.55 ? '#e69d55' : '#ad5432', lit);
+      else if (dead) col = pMix('#10141c', elev > 0.54 ? '#636870' : '#35404d', lit);
+      else {
+        col = elev > 0.53 ? pMix('#09141d', '#549c62', lit) : pMix('#060f1c', '#227ba8', lit);
+        if (lit < 0.25 && elev > 0.53 && rand(dx, dy, 4) > 0.9) col = '#ffcf72';
+      }
+      pDot(cx + dx, cy + dy, col);
+    }
+  }
+
+  if (!dead) {
+    for (let i = 0; i < 96; i++) {
+      const a = (i / 96) * Math.PI * 2 + now * 0.16;
+      if (Math.sin(a) >= 0) {
+        const built = (i % 12) / 12 < clamp(0.35 + st.ringBuilt * 0.65);
+        pDot(cx + Math.cos(a) * rx, cy + Math.sin(a) * ry, i % 16 === 0 && built ? '#fff9de' : built ? '#ffcf72' : '#ffffff38');
+      }
+    }
+    if (st.broadcast) pRing(cx, cy, rx + 14 + ((now * 28) % 85), '#7ee3cb66', 3);
+  }
+  hits.push({ kind: 'ring', x: (cx / w) * vw, y: (cy / h) * vh, r: pR + 12 });
+  return hits;
+}
+
+function renderDiorama(canvas, state, record, cam, ui, nowSec) {
+  const vw0 = canvas.clientWidth || innerWidth;
+  const st = state.story || { eraIdx: 0, surfaceT: 3000, ripples: 0.35 };
+  const idx = ui.eraOverride !== null ? ui.eraOverride : st.eraIdx;
+  const { vw, vh, targetW, targetH } = fitBuffer(canvas, vw0 < 720 ? 1.85 : 2.35);
+  const ctx = canvas.getContext('2d');
+  pxCtx = ctx;
+  ctx.imageSmoothingEnabled = false;
+
+  if (idx === 0) return renderGenesis(ctx, vw, vh, targetW, targetH, st, nowSec);
+  if (idx === 1) return renderStars(ctx, vw, vh, targetW, targetH, state, st, nowSec);
+  if (idx === 2) return renderDisk(ctx, vw, vh, targetW, targetH, state, st, nowSec);
+  if (idx === 3) return renderVents(ctx, vw, vh, targetW, targetH, state, st, nowSec);
+  if (idx === 4) return renderOxygen(ctx, vw, vh, targetW, targetH, state, st, nowSec);
+  if (idx === 5) return renderLife(ctx, vw, vh, targetW, targetH, state, st, nowSec);
+  if (idx === 6) return renderLights(ctx, vw, vh, targetW, targetH, state, st, nowSec);
+  return renderApex(ctx, vw, vh, targetW, targetH, state, record, ui, st, nowSec);
 }

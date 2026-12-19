@@ -12,6 +12,7 @@ if (typeof module !== 'undefined' && module.exports) {
     refreshSummary,
     summarize,
   } = require('./kernel');
+  var { createStory, applyStoryCommand, stepStory } = require('./story');
 }
 
 function cloneShallowWell(w) {
@@ -25,7 +26,11 @@ function cloneShallowWell(w) {
 
 // Advance state by one logical tick using adaptive cosmic dt + Equation-Free validation.
 function stepSystem(state, commands = []) {
-  for (const cmd of commands) applyCommand(state, cmd);
+  if (!state.story) state.story = createStory(state.seed);
+  for (const cmd of commands) {
+    const handled = applyStoryCommand(state, cmd);
+    if (!handled) applyCommand(state, cmd);
+  }
 
   state.tick += 1;
   state.dtYears = nextDtYears(state);
@@ -75,6 +80,9 @@ function stepSystem(state, commands = []) {
 
   // Advance light-cone delayed interstellar flights and percolation propagation.
   stepInterstellar(state);
+
+  // Advance coupled physical-era story ledger (Genesis -> Stars -> Disk -> Vents -> Oxygen -> Life -> Lights -> Apex).
+  stepStory(state);
 
   refreshSummary(state);
   return summarize(state);

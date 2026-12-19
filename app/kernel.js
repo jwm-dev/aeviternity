@@ -1175,6 +1175,7 @@ if (typeof module !== 'undefined' && module.exports) {
     REACTIONS,
     DEFAULT_PARAMS,
     clamp,
+    lerp,
     rand,
     sampleCosmos,
     catalysisMask,

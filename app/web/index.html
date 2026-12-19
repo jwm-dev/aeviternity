@@ -44,6 +44,16 @@
       canvas#stage.dragging { cursor: grabbing; }
       canvas#stage.pointing { cursor: pointer; }
       canvas#stage.targeting { cursor: crosshair; }
+      #fade-veil {
+        position: fixed;
+        inset: 0;
+        background: #060d18;
+        opacity: 0;
+        pointer-events: none;
+        z-index: 5;
+        transition: opacity 280ms ease;
+      }
+      #fade-veil.on { opacity: 0.72; }
 
       /* Minimal floating chrome — zero sidebars, zero drawers, zero tables */
       .hud { position: fixed; z-index: 10; pointer-events: none; }
@@ -373,10 +383,10 @@
     </style>
   </head>
   <body>
-    <canvas id="stage" aria-label="Aeviternity living pixel-art cosmos and worlds"></canvas>
+    <canvas id="stage" aria-label="Aeviternity living pixel-art dioramas"></canvas>
+    <div id="fade-veil"></div>
 
     <div id="hud-tl" class="hud">
-      <button id="btn-back" class="pill" hidden>← Sky</button>
       <svg viewBox="0 0 24 24" aria-hidden="true">
         <rect x="10" y="1" width="4" height="5" fill="#ffcf72" />
         <rect x="10" y="18" width="4" height="5" fill="#ffcf72" />
@@ -390,7 +400,7 @@
           <span id="title-name">Aeviternity</span>
           <span class="dot" id="conn-dot" title="Connected"></span>
         </div>
-        <span id="title-meta">3 min · Genesis</span>
+        <span id="title-meta">380 kyr · Recombination</span>
       </div>
     </div>
 
@@ -402,7 +412,7 @@
     </div>
 
     <div id="timeline-wrap">
-      <div id="story-line">Too hot for light to travel. Matter is a bright, even sea.</div>
+      <div id="story-line">Electrons bind to protons. A 3,000 K fog snaps clear into dark space.</div>
       <div id="timeline-bar">
         <button id="btn-play" aria-label="Pause">Ⅱ</button>
         <div id="era-track" aria-label="Cosmic timeline">

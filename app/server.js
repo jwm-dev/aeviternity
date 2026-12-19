@@ -21,7 +21,7 @@ const host = hostname();
 
 function bundle() {
   return readFileSync(__dirname + '/web/index.html', 'utf8').replace('/*CODE*/', () =>
-    ['kernel', 'clock', 'record', 'web/render', 'web/ui']
+    ['kernel', 'story', 'clock', 'record', 'web/render', 'web/ui']
       .map((name) =>
         readFileSync(__dirname + '/' + name + '.js', 'utf8')
           .replace(/if \(typeof module !== 'undefined' && module\.exports\) \{[\s\S]*?\n\}/g, '')

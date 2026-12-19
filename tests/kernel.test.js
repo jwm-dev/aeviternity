@@ -171,3 +171,37 @@ test('bundled browser script parses cleanly', () => {
   const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
   new vm.Script(script);
 });
+
+test('nested story physics couples enrichment, water, oxidation, Snowball thaw, coal, and impact scars', () => {
+  const { createStory, applyStoryCommand } = require('../app/story');
+  const s = createState(814);
+  s.story = createStory(814);
+
+  runTicks(s, 18); // Stars era
+  const zBefore = s.story.heavyZ;
+  applyStoryCommand(s, { kind: 'supernova' });
+  assert.ok(s.story.heavyZ > zBefore, 'Supernova enriches heavy elements');
+
+  runTicks(s, 10); // Disk era
+  const wBefore = s.story.water;
+  applyStoryCommand(s, { kind: 'comet' });
+  assert.ok(s.story.water > wBefore, 'Icy comets add water inventory');
+
+  runTicks(s, 26); // Through Vents -> Oxygen
+  assert.ok(s.story.o2 > 0.25, 'Photosynthesis accumulates free oxygen');
+  assert.ok(s.story.oxidized, 'Great Oxidation fires and leaves a scar');
+  assert.ok(s.story.scars.some((x) => x.kind === 'goe'));
+
+  runTicks(s, 16); // Into Carboniferous Life
+  assert.ok(s.story.coal > 0.2, 'Carboniferous forests bury real coal stock');
+  const bioBefore = s.story.biomass;
+  applyStoryCommand(s, { kind: 'asteroid' });
+  assert.ok(s.story.biomass < bioBefore, 'Asteroid impact slashes biomass');
+  assert.ok(s.story.scars.some((x) => x.kind === 'impact'));
+
+  // Coal burn in Lights spends stored coal and spikes CO2
+  const co2Before = s.story.co2;
+  const coalBefore = s.story.coal;
+  applyStoryCommand(s, { kind: 'burn_coal' });
+  assert.ok(s.story.coal < coalBefore && s.story.co2 > co2Before, 'Burning coal depletes reserve and raises CO2');
+});
