@@ -2,206 +2,278 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { once } = require('node:events');
 const { randomUUID } = require('node:crypto');
-const vm = require('node:vm');
-const {
-  createState,
-  solveRAF,
-  sampleCosmos,
-  applyCommand,
-  effectivePop,
-  csvRow,
-  csvHeader,
-} = require('../app/kernel');
-const { stepSystem, runTicks } = require('../app/clock');
+const { Script } = require('node:vm');
+const { mass, sampleCosmos, terrain, first, createState } = require('../app/kernel');
+const { stepSystem, runTicks, summarize, apply, routes, speed } = require('../app/clock');
 const { filterRecord } = require('../app/record');
-const { connect, ensureBranch, advanceBranch, enqueueCommand, forkBranch, createStudy, processOneStudyJob, getStudy } = require('../app/store');
 const { server, bundle } = require('../app/server');
-
-test('cosmology cools monotonically and GHZ constrains inner SN vs outer Z floor', () => {
-  const early = sampleCosmos(380000);
-  const late = sampleCosmos(13.8e9);
-  assert.ok(early.Tcmb > 2800);
-  assert.ok(late.Tcmb < 3.0 && late.Tcmb > 2.4);
-
-  const s = createState(814);
-  runTicks(s, 110);
-  const inner = s.wells.filter((w) => w.rKpc < 6);
-  const outer = s.wells.filter((w) => w.rKpc > 12);
-  const meanZ = (arr) => arr.reduce((a, b) => a + b.Z, 0) / arr.length;
-  assert.ok(meanZ(inner) > meanZ(outer), 'Inner galaxy must enrich faster than outer rim');
-  assert.ok(s.activity.supernovaeTotal > 0, 'Inner supernova sterilization must occur');
-  assert.ok(outer.some((w) => !w.hasRocky), 'Outer rim should retain metallicity-limited worlds');
-});
-
-test('RAF solver closes only when reactions are reflexively catalyzed from the food set', () => {
-  const closed = solveRAF([0, 1, 2, 3, 4, 5, 6]);
-  assert.equal(closed.closed, true);
-  assert.ok(closed.reactions.length >= 2);
-  const broken = solveRAF([0, 2, 4]); // missing catalyst loops
-  assert.equal(broken.closed, false);
-  assert.equal(broken.reactions.length, 0);
-});
-
-test('Eigen error threshold triggers collapse under excessive mutation rate', () => {
-  const ok = createState(814);
-  const mut = createState(814, { mutRate: 0.24 });
-  runTicks(ok, 80);
-  runTicks(mut, 80);
-  assert.ok(ok.activity.maxTier >= 5, 'Healthy mutation rate reaches higher tiers');
-  assert.ok(mut.activity.meanErrRatio > ok.activity.meanErrRatio, 'High mutation pushes L*mu/ln(sigma) upward');
-  assert.ok(
-    mut.wells[mut.focal.wellId].pop <= ok.wells[ok.focal.wellId].pop,
-    'Error catastrophe suppresses sustained focal population',
+const {
+  connect,
+  ensureBranch,
+  snapshot,
+  readTape,
+  advanceBranch,
+  enqueueCommand,
+  forkBranch,
+  createStudy,
+  processOneStudyJob,
+  getStudy,
+  replay,
+} = require('../app/store');
+const at = (tick, options = {}, seed = 814) => runTicks(createState(seed, options), tick);
+const fork = (s, kind, params, id = 'trial') => {
+  const alt = structuredClone(s);
+  apply(alt, { kind, params, id });
+  return alt;
+};
+test('cooling, seeded geography and a bounded material account', () => {
+  assert.ok(sampleCosmos(380000).Tcmb > 2700);
+  assert.ok(sampleCosmos(4e9).Tcmb < sampleCosmos(1e9).Tcmb);
+  assert.equal(terrain(814).elevation.length, 96 * 64);
+  const s = createState(),
+    initial = mass(s);
+  for (let i = 0; i < 300; i++) {
+    const before = s.year;
+    stepSystem(s);
+    assert.ok(s.year > before);
+    assert.ok(Math.abs(mass(s) - initial) < 1e-7);
+  }
+  const l = s.ledger;
+  assert.equal(
+    l.mined,
+    l.refined +
+      l.lost +
+      s.flights.length +
+      s.nodes.reduce((x, n) => x + n.ore, 0) +
+      s.world.towns.reduce((x, n) => x + n.ore, 0),
   );
+  assert.ok(Math.abs(l.work - l.spent - s.nodes.reduce((x, n) => x + n.energy, s.world.power)) < 1e-6);
 });
-
-test('Nowak cooperation rule collapses higher tiers when b/c falls below graph degree k', () => {
-  const coop = createState(814, { coopBenefit: 3.4, graphDegree: 2.0 });
-  const defect = createState(814, { coopBenefit: 1.0, graphDegree: 5.0 });
-  runTicks(coop, 85);
-  runTicks(defect, 85);
-  assert.ok(coop.activity.coopFrac > defect.activity.coopFrac, 'Higher b/c/k ratio sustains cooperation');
-  assert.ok(coop.activity.maxTier > defect.activity.maxTier, 'Cooperation unlocks higher organizational tiers');
+test('no stellar metal yield means no rocky world, settlements or flights across 100 seeds', () => {
+  for (let seed = 814; seed < 914; seed++) {
+    const s = at(240, { zYield: 0 }, seed);
+    assert.equal(summarize(s).rocky, 0);
+    assert.equal(s.world, null);
+    assert.deepEqual(s.nodes, []);
+    assert.deepEqual(s.flights, []);
+  }
 });
-
-test('Kolchinsky-Wolpert scrambled cues reduce semantic information below intact fork', () => {
-  const intact = createState(814);
-  runTicks(intact, 68);
-  const scrambled = JSON.parse(JSON.stringify(intact));
-  applyCommand(scrambled, { kind: 'scramble', params: { scrambled: true } });
-  runTicks(intact, 20);
-  runTicks(scrambled, 20);
-  const siIntact = intact.wells[intact.focal.wellId].semInfo;
-  const siScrambled = scrambled.wells[scrambled.focal.wellId].semInfo;
-  assert.ok(siIntact > siScrambled, `Expected intact (${siIntact}) > scrambled (${siScrambled})`);
+test('unseeded seas remain lifeless, an icebound coast need not follow the reference run', () => {
+  const quiet = at(270, { origin: false });
+  assert.ok(first(quiet, 'ocean'));
+  assert.equal(quiet.world.oxygen, 0);
+  assert.ok(!first(quiet, 'air'));
+  const cold = at(240, {}, 823);
+  assert.ok(first(cold, 'ice'));
+  assert.ok(!first(cold, 'orbit'));
 });
-
-test('severing the focal pass halves effective population and triggers Tasmanian constraint', () => {
-  const open = createState(814);
-  runTicks(open, 80);
-  const severed = JSON.parse(JSON.stringify(open));
-  applyCommand(severed, { kind: 'barrier', params: { open: false } });
-  runTicks(open, 20);
-  runTicks(severed, 20);
-  assert.ok(effectivePop(severed.focal).Neff < effectivePop(open.focal).Neff);
-  assert.ok(severed.wells[severed.focal.wellId].Neff <= 96);
+test('removing producers removes biological oxygen production', () => {
+  const s = fork(at(100), 'sterile');
+  const oxygen = s.world.oxygen;
+  runTicks(s, 90);
+  assert.equal(s.world.source, 0);
+  assert.ok(s.world.oxygen <= oxygen);
+  assert.equal(s.nodes.length, 0);
 });
-
-test('deterministic JSON checkpoint restart matches uninterrupted CSV byte-for-byte', () => {
-  const a = createState(814);
-  runTicks(a, 50);
-  const b = JSON.parse(JSON.stringify(a));
-  runTicks(a, 35);
-  runTicks(b, 35);
-  assert.equal(csvRow(a), csvRow(b));
-  assert.equal(csvHeader().split(',').length, csvRow(a).split(',').length);
+test('a channel closure and corrupted cues reach the same population the viewer inspects', () => {
+  const s = at(94),
+    closed = fork(s, 'inlet'),
+    scramble = fork(s, 'scramble');
+  for (const x of [closed, scramble, s]) runTicks(x, 36);
+  assert.notEqual(closed.world.mat.length, s.world.mat.length);
+  assert.notDeepEqual(scramble.world.mat, s.world.mat);
+  assert.ok(s.world.fossils.length > 0);
 });
-
-test('Aevum record masks pre-recombination fog and exhibits Signor-Lipps bias', () => {
-  const early = createState(814);
-  const rec0 = filterRecord(early);
-  assert.equal(rec0.opaqueCmb, true);
-  assert.equal(rec0.horizonKpc, 0);
-
-  const late = createState(814);
-  runTicks(late, 110);
-  const rec = filterRecord(late);
-  assert.equal(rec.opaqueCmb, false);
-  assert.ok(rec.preservedCount + rec.droppedCount === late.archiveMarks.length);
-  assert.ok(rec.droppedCount > 0, 'Taphonomic filter must drop some events');
+test('impact and lost knowledge have consequences downstream', () => {
+  const pre = at(141);
+  const hit = runTicks(fork(pre, 'impact'), 160);
+  const archive = runTicks(fork(at(146), 'archive'), 150);
+  assert.equal(hit.nodes.length, 0);
+  assert.equal(archive.world.device, undefined);
+  assert.ok(runTicks(pre, 160).nodes.length > 1);
 });
-
-test('liveness stays 200 during Redis outage while readiness returns 503', async (t) => {
-  const s = server(
+test('the archived gauge has ancestors, a working controller and a physical descendant', () => {
+  const s = at(185),
+    w = s.world;
+  assert.ok(w.lastLesson.from !== w.lastLesson.to);
+  assert.ok(w.fossils.some((f) => f.root === w.device.calibration));
+  assert.ok(w.device.error < w.device.naive && w.device.repairs > 0);
+  assert.ok(s.flights.length);
+  assert.equal(s.flights[0].calibration, w.device.calibration);
+  const f = s.flights[0],
+    a = s.clouds[f.from],
+    b = s.clouds[f.to];
+  assert.ok(Math.abs((f.due - f.depart) * speed - Math.hypot(a.x - b.x, a.y - b.y)) < 1e-5);
+  const due = f.due;
+  s.nodes[0].alive = false;
+  while (s.year < due - 1e-6) stepSystem(s);
+  assert.ok(s.events.some((e) => e.parent === f.anchor && e.year >= due - 1e-6));
+  assert.ok(!s.flights.includes(f));
+});
+test('a return message reaches a real receiver, then contributes to a repair', () => {
+  const s = at(315);
+  assert.ok(first(s, 'land').year < first(s, 'return').year);
+  assert.ok(first(s, 'mutual') && first(s, 'care'));
+  assert.ok(s.nodes.some((n) => n.service && n.savedError > 0));
+  assert.equal(runTicks(fork(at(170), 'silence'), 145).returns, 0);
+});
+test('a launch fails before construction, then debits source stock and work exactly once', () => {
+  assert.equal(fork(at(60), 'relay', { from: 1, to: 2 }).receipts.trial.status, 'rejected');
+  const s = runTicks(fork(at(166), 'reserve'), 30),
+    home = s.nodes[0];
+  const route = routes(s, s.host)[0];
+  const a = fork(s, 'relay', { from: s.host, to: route.i }, 'launch');
+  assert.equal(a.receipts.launch.status, 'launched');
+  assert.equal(home.ore - a.nodes[0].ore, 1);
+  assert.equal(home.energy - a.nodes[0].energy, 22);
+  runTicks(a, 320);
+  assert.ok(['arrived', 'lost'].includes(a.receipts.launch.status));
+  assert.equal(a.deliveries.filter((d) => d.to === route.i).length <= 1, true);
+});
+test('observations never include an emission that has yet to arrive', () => {
+  const s = at(285);
+  assert.ok(filterRecord(createState()).opaque);
+  s.traces = [{ site: 4, sent: s.year - 1, arrival: s.year + 3 }];
+  assert.deepEqual(filterRecord(s).signals, []);
+  s.year += 4;
+  assert.equal(filterRecord(s).signals.length, 1);
+  assert.ok(!JSON.stringify(filterRecord(s)).includes('trueAnswer'));
+});
+test('restarts preserve full state, future gradient, in-flight craft and replay', () => {
+  const s = at(200),
+    copy = JSON.parse(JSON.stringify(s));
+  assert.deepEqual(runTicks(s, 155), runTicks(copy, 155));
+  const log = [
+    { at: 95, kind: 'inlet' },
+    { at: 110, kind: 'scramble' },
+  ];
+  const forked = fork(at(95), 'inlet', undefined, undefined);
+  // Use the identical committed input including its receipt ID.
+  log[0].id = 'trial';
+  runTicks(forked, 15);
+  apply(forked, log[1]);
+  runTicks(forked, 70);
+  assert.deepEqual(replay({ seed: 814, log, tick: 180 }, 180), forked);
+});
+test('the distributed browser uses the exact same modules', () => {
+  const script = bundle().split('<script>')[1].split('</script>')[0];
+  new Script(script);
+  assert.ok(script.includes('function stepSystem('));
+});
+test('liveness is independent of Redis and readiness withdraws on failure', async (t) => {
+  const http = server(
     {
-      ping: async () => {
-        throw Error('redis down');
+      ping() {
+        throw Error('storage offline');
       },
     },
-    'api',
+    'worker',
   ).listen(0, '127.0.0.1');
-  await once(s, 'listening');
-  t.after(() => s.close());
-  const base = 'http://127.0.0.1:' + s.address().port;
+  await once(http, 'listening');
+  t.after(() => http.close());
+  const base = 'http://127.0.0.1:' + http.address().port;
   assert.equal((await fetch(base + '/healthz')).status, 200);
   assert.equal((await fetch(base + '/ready')).status, 503);
 });
-
-test('Redis fenced leases, forks, immutable receipts, and study queue work end-to-end', { skip: !process.env.TEST_REDIS_ADDR }, async (t) => {
+async function fixture(t) {
   const db = connect(process.env.TEST_REDIS_ADDR, randomUUID() + ':');
   await once(db, 'ready');
   t.after(() => db.disconnect());
+  await ensureBranch(db);
+  const advance = async (before) => {
+    await db.del('run:main:lease');
+    return advanceBranch(db, 'main', 'test', 1000, before);
+  };
+  return { db, advance };
+}
+const opts = { skip: !process.env.TEST_REDIS_ADDR };
+test('Redis fences stale checkpoints, acks, and replay while paused', opts, async (t) => {
+  const { db, advance } = await fixture(t);
+  const results = await Promise.all([1, 2].map((i) => advanceBranch(db, 'main', 'w' + i)));
+  assert.equal(results.filter(Boolean).length, 1);
+  await enqueueCommand(db, 'main', { kind: 'fastforward', params: { ticks: 63 } });
+  assert.equal(await advance(() => db.set('run:main:lease', 'new owner')), false);
+  assert.equal(await db.hlen('run:main:points'), 0);
+  await advance();
+  assert.equal(await db.hlen('run:main:points'), 1);
+  await enqueueCommand(db, 'main', { kind: 'pause', params: { paused: true } });
+  await advance();
+  const cmd = await enqueueCommand(db, 'main', { kind: 'inlet' });
+  await advance();
+  assert.equal((await snapshot(db, 'main')).tick, 64);
+  assert.ok((await snapshot(db, 'main')).flags.closed);
+  assert.equal(JSON.parse(await db.get('receipt:' + cmd.id)).status, 'applied');
+  await enqueueCommand(db, 'main', { kind: 'fastforward', params: { ticks: 56 } });
+  await advance();
+  const before = await readTape(db, 'main');
+  const alt = await forkBranch(db, { tick: 97, fromBranch: 'main' });
+  assert.deepEqual(await snapshot(db, alt.branch), replay(before, 97));
+  assert.deepEqual(await snapshot(db, 'main', 97), replay(before, 97));
+  assert.deepEqual(await readTape(db, 'main'), before);
+});
+test('interrupted study work is reclaimed without a duplicate result', opts, async (t) => {
+  const { db } = await fixture(t);
+  const job = await createStudy(db, 814, 1, 148);
+  await assert.rejects(
+    processOneStudyJob(db, 'killed', () => {
+      throw Error('crash');
+    }),
+  );
+  const pending = await db.zrange('work', 0, -1);
+  assert.equal(pending.length, 3);
+  for (const q of pending) await db.zadd('work', 0, q);
+  for (let i = 0; i < 3; i++) assert.ok(await processOneStudyJob(db, 'replacement'));
+  const m = await getStudy(db, job.id);
+  assert.equal(m.done, 3);
+  assert.equal(new Set(m.results.map((v) => v.treatment)).size, 3);
+  assert.equal(await processOneStudyJob(db, 'done'), false);
+});
 
-  await ensureBranch(db, 'main', 814);
-  const race = await Promise.all([
-    advanceBranch(db, 'main', 'w1', 500),
-    advanceBranch(db, 'main', 'w2', 500),
-  ]);
-  assert.equal(race.filter(Boolean).length, 1, 'Exactly one worker wins the lease');
-
-  await db.del('run:main:lease');
-  const stale = await advanceBranch(db, 'main', 'w1', 500, () => db.set('run:main:lease', 'other'));
-  assert.equal(stale, false, 'Stale lease token cannot overwrite state');
-
-  const queued = await enqueueCommand(db, 'main', { kind: 'fastforward', params: { ticks: 12 } });
-  assert.ok(queued.receipt.id);
-  await db.del('run:main:lease');
-  assert.equal(await advanceBranch(db, 'main', 'w2', 500), true);
-  const rec = JSON.parse(await db.get('receipt:' + queued.receipt.id));
-  assert.equal(rec.status, 'applied');
-
-  const forked = await forkBranch(db, { fromBranch: 'main', kind: 'scramble', params: { scrambled: true } });
-  assert.equal(forked.receipt.status, 'forked');
-
-  const st = await createStudy(db, 814, 3, 45);
-  assert.equal(st.total, 9);
-  for (let i = 0; i < 9; i++) {
-    assert.equal(await processOneStudyJob(db, 'worker-test'), true);
+test('a written record can replace missing teachers, isolation interrupts learning', () => {
+  const early = runTicks(fork(at(144), 'teachers'), 120);
+  const late = runTicks(fork(at(147), 'teachers'), 120);
+  const isolated = runTicks(fork(at(135), 'isolate'), 120);
+  assert.equal(early.world.device, undefined);
+  assert.ok(late.world.device.repairs > 0);
+  const decision = at(162).world.device;
+  assert.ok(decision.deferred < 0.44 && decision.serviced > 0.44 && decision.reserve > 0);
+  assert.equal(isolated.world.insight, 0);
+  assert.equal(isolated.world.towns.length, 0);
+});
+test('relayed maintenance has a physical origin and arrival before the repair', () => {
+  const s = at(720);
+  const renewal = first(s, 'renew');
+  assert.ok(renewal);
+  const prior = (e) => s.events.find((a) => a.id === e.parent);
+  const arrival = prior(renewal),
+    relay = prior(arrival),
+    repair = prior(relay);
+  assert.equal(arrival.kind, 'return');
+  assert.equal(relay.kind, 'weave');
+  assert.ok(['renew', 'restore'].includes(repair.kind));
+  assert.ok(relay.year < arrival.year && arrival.year <= renewal.year);
+  assert.ok(!first(runTicks(fork(at(170), 'silence'), 550), 'renew'));
+});
+test('a worker lost mid-flight cannot publish, its successor replays a fork once', opts, async (t) => {
+  const { db, advance } = await fixture(t);
+  for (const ticks of [64, 64, 56]) {
+    await enqueueCommand(db, 'main', { kind: 'fastforward', params: { ticks } });
+    await advance();
   }
-  const done = await getStudy(db, st.id);
-  assert.equal(done.done, 9);
-});
-
-test('bundled browser script parses cleanly', () => {
-  // Check once web files exist (skip gracefully during headless phase).
-  const fs = require('node:fs');
-  if (!fs.existsSync(__dirname + '/../app/web/render.js')) return;
-  const html = bundle();
-  assert.match(html, /id="stage"/);
-  const script = html.match(/<script>([\s\S]*)<\/script>/)[1];
-  new vm.Script(script);
-});
-
-test('nested story physics couples enrichment, water, oxidation, Snowball thaw, coal, and impact scars', () => {
-  const { createStory, applyStoryCommand } = require('../app/story');
-  const s = createState(814);
-  s.story = createStory(814);
-
-  runTicks(s, 18); // Stars era
-  const zBefore = s.story.heavyZ;
-  applyStoryCommand(s, { kind: 'supernova' });
-  assert.ok(s.story.heavyZ > zBefore, 'Supernova enriches heavy elements');
-
-  runTicks(s, 10); // Disk era
-  const wBefore = s.story.water;
-  applyStoryCommand(s, { kind: 'comet' });
-  assert.ok(s.story.water > wBefore, 'Icy comets add water inventory');
-
-  runTicks(s, 26); // Through Vents -> Oxygen
-  assert.ok(s.story.o2 > 0.25, 'Photosynthesis accumulates free oxygen');
-  assert.ok(s.story.oxidized, 'Great Oxidation fires and leaves a scar');
-  assert.ok(s.story.scars.some((x) => x.kind === 'goe'));
-
-  runTicks(s, 16); // Into Carboniferous Life
-  assert.ok(s.story.coal > 0.2, 'Carboniferous forests bury real coal stock');
-  const bioBefore = s.story.biomass;
-  applyStoryCommand(s, { kind: 'asteroid' });
-  assert.ok(s.story.biomass < bioBefore, 'Asteroid impact slashes biomass');
-  assert.ok(s.story.scars.some((x) => x.kind === 'impact'));
-
-  // Coal burn in Lights spends stored coal and spikes CO2
-  const co2Before = s.story.co2;
-  const coalBefore = s.story.coal;
-  applyStoryCommand(s, { kind: 'burn_coal' });
-  assert.ok(s.story.coal < coalBefore && s.story.co2 > co2Before, 'Burning coal depletes reserve and raises CO2');
+  const alt = await forkBranch(db, { fromBranch: 'main', tick: 181 });
+  const from = await snapshot(db, alt.branch);
+  assert.ok(from.flights.length);
+  const order = await enqueueCommand(db, alt.branch, { kind: 'fastforward', params: { ticks: 64 } });
+  await assert.rejects(
+    advanceBranch(db, alt.branch, 'failed', 100, () => {
+      throw Error('process interrupted');
+    }),
+  );
+  assert.equal((await snapshot(db, alt.branch)).tick, 181);
+  assert.equal(JSON.parse(await db.get('receipt:' + order.id)).status, 'queued');
+  await db.del('run:' + alt.branch + ':lease');
+  assert.ok(await advanceBranch(db, alt.branch, 'successor'));
+  assert.deepEqual(await snapshot(db, alt.branch), runTicks(from, 64));
+  assert.equal(JSON.parse(await db.get('receipt:' + order.id)).status, 'applied');
+  assert.equal((await snapshot(db, 'main')).tick, 184);
 });

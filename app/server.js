@@ -1,38 +1,43 @@
-// Stateless HTTP API + worker entrypoint for Aeviternity 2.0.
+// Stateless HTTP API + worker entrypoint for Aeviternity 4.0.
 const http = require('node:http');
 const { hostname } = require('node:os');
 const { gzipSync } = require('node:zlib');
 const { readFileSync } = require('node:fs');
 const {
   connect,
-  branchKeys,
   ensureBranch,
   advanceBranch,
   enqueueCommand,
   forkBranch,
-  resetMain,
+  readTape,
+  snapshot,
   createStudy,
   processOneStudyJob,
   getStudy,
-  buildCsv,
 } = require('./store');
-
+const { summarize } = require('./clock');
+const { filterRecord } = require('./record');
 const host = hostname();
-
 function bundle() {
-  return readFileSync(__dirname + '/web/index.html', 'utf8').replace('/*CODE*/', () =>
-    ['kernel', 'story', 'clock', 'record', 'web/render', 'web/ui']
-      .map((name) =>
-        readFileSync(__dirname + '/' + name + '.js', 'utf8')
-          .replace(/if \(typeof module !== 'undefined' && module\.exports\) \{[\s\S]*?\n\}/g, '')
-          .replace(/if \(typeof module !== 'undefined' && module\.exports\) module\.exports = .*/g, ''),
-      )
-      .join('\n;\n'),
+  const parts = ['kernel', 'clock', 'record', 'web/render', 'web/ui'].map(
+    (name) =>
+      'modules["./' +
+      name +
+      '"]=(module,require)=>{\n' +
+      readFileSync(__dirname + '/' + name + '.js', 'utf8') +
+      '\n};',
   );
+  const src =
+    '(()=>{const modules={},cache={};function load(n){if(!cache[n]){const m={exports:{}};cache[n]=m;modules[n](m,load)}return cache[n].exports}' +
+    parts.join('\n') +
+    "load('./web/ui')})();";
+  return readFileSync(__dirname + '/web/index.html', 'utf8').replace('/*CODE*/', () => src);
 }
-
 async function readJsonBody(req, maxBytes = 2048) {
-  const ct = String(req.headers['content-type'] || '').split(';')[0].trim().toLowerCase();
+  const ct = String(req.headers['content-type'] || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
   if (ct !== 'application/json') return { error: 'Content-Type must be application/json', status: 400 };
   let body = '';
   for await (const chunk of req) {
@@ -72,179 +77,122 @@ function server(db, role = 'api') {
       }
       if (role !== 'api') return send(404, { error: 'worker process' });
 
+      const branch = url.searchParams.get('branch') || 'main';
+      const answer = (v, status = 200) =>
+        v ? send(status, v) : send(404, { error: 'Unavailable run or action' });
       if (req.method === 'POST') {
         const parsed = await readJsonBody(req);
         if (parsed.error) return send(parsed.status, { error: parsed.error });
-        const body = parsed.data;
-
-        if (path === '/api/intervene') {
-          const branch = body.branch || 'main';
-          const out = await enqueueCommand(db, branch, body);
-          if (out.error) return send(out.status, { error: out.error });
-          return send(202, out.receipt);
-        }
-        if (path === '/api/fork') {
-          const out = await forkBranch(db, body);
-          if (out.error) return send(out.status, { error: out.error });
-          return send(201, out);
-        }
-        if (path === '/api/reset') {
-          const seed = Number.isInteger(body.seed) ? body.seed : 814;
-          const out = await resetMain(db, seed);
-          return send(200, out.receipt);
+        const b = parsed.data;
+        if (!b || typeof b !== 'object') return send(400, { error: 'Invalid data' });
+        if (path === '/api/intervene')
+          return answer(await enqueueCommand(db, b.branch || 'main', b), 202);
+        if (path === '/api/fork' || path === '/api/new') {
+          if ((await db.zcard('runs')) >= 28)
+            return send(409, {
+              error: 'Local run capacity reached. Existing histories remain intact.',
+            });
+          const opts = path === '/api/new' ? { seed: Number.isSafeInteger(b.seed) ? b.seed : 814 } : b;
+          return answer(await forkBranch(db, opts), 201);
         }
         if (path === '/api/study') {
-          const out = await createStudy(db, body.seed || 814, body.count || 12, body.ticks || 75);
-          return send(202, out);
+          if ((await db.zcard('work')) > 300) return send(429, { error: 'Study queue busy' });
+          return answer(await createStudy(db, Number(b.seed) || 814, b.count, b.ticks), 202);
         }
-        return send(404, { error: 'Unknown path' });
+        return send(404, { error: 'Unknown route' });
       }
-
       if (req.method !== 'GET') return send(405, { error: 'Unsupported method' });
-
       if (path === '/') return send(200, html, 'text/html');
       if (path === '/favicon.ico') return send(204, '');
-
+      if (path === '/api/tape') return answer(await readTape(db, branch));
+      if (path === '/api/runs') return send(200, await db.zrange('runs', 0, -1));
       if (path === '/api/status') {
-        const [mv, fv, qLen] = await Promise.all([
-          db.get(branchKeys('main')[2]),
-          db.get(branchKeys('fork')[2]),
-          db.llen('study:queue'),
-        ]);
-        const mainView = mv ? JSON.parse(mv) : null;
-        const forkView = fv ? JSON.parse(fv) : null;
-        if (!mainView) return send(503, { error: 'Initializing kernel at t=0' });
-        const summ = (v) => ({
-          worker: v.owner,
-          tick: v.frame.tick,
-          tYears: v.frame.tYears,
-          regime: v.frame.regime,
-          maxTier: v.frame.maxTier,
-          occupiedWells: v.frame.occupiedWells,
-          driftErr: v.frame.driftErr,
-          paused: v.paused,
-          speed: v.speed,
-          updated: v.time,
-        });
+        const t = await readTape(db, branch);
+        if (!t) return send(503, { error: 'Waiting for engine' });
         return send(200, {
-          replica: host,
-          studyQueue: qLen,
-          main: summ(mainView),
-          fork: forkView ? summ(forkView) : null,
-        });
-      }
-
-      if (path === '/api/state') {
-        const branch = url.searchParams.get('branch') === 'fork' ? 'fork' : 'main';
-        const bk = branchKeys(branch);
-        const fk = branchKeys('fork');
-        const [rawView, rawHist, rawOtherHist, rawMainPaused, rawMainSpeed] = await db.mget(
-          bk[2],
-          bk[4],
-          branch === 'main' ? fk[4] : branchKeys('main')[4],
-          bk[6],
-          bk[7],
-        );
-        if (!rawView) return send(branch === 'fork' ? 404 : 503, { error: 'Branch unavailable' });
-        const view = JSON.parse(rawView);
-        const history = rawHist ? JSON.parse(rawHist) : [view.frame];
-        const otherHistory = rawOtherHist ? JSON.parse(rawOtherHist) : [];
-        return send(200, {
-          replica: host,
           branch,
-          owner: view.owner,
-          updated: view.time,
-          paused: rawMainPaused === '1',
-          speed: Math.max(1, Math.min(16, Number(rawMainSpeed) || 1)),
-          frame: view.frame,
-          state: view.state,
-          record: view.record,
-          history,
-          otherHistory,
+          replica: host,
+          worker: t.owner,
+          owner: t.owner,
+          tick: t.tick,
+          year: t.year,
+          paused: t.paused,
+          schema: t.schema,
+          studyQueue: await db.zcard('work'),
         });
       }
-
-      if (path === '/api/record') {
-        const branch = url.searchParams.get('branch') === 'fork' ? 'fork' : 'main';
-        const raw = await db.get(branchKeys(branch)[2]);
-        if (!raw) return send(404, { error: 'Branch unavailable' });
-        const v = JSON.parse(raw);
-        return send(200, { branch, tick: v.frame.tick, record: v.record });
+      if (path === '/api/record' || path === '/api/state') {
+        const s = await snapshot(
+          db,
+          branch,
+          url.searchParams.has('tick') ? Number(url.searchParams.get('tick')) : undefined,
+        );
+        if (!s) return answer(null);
+        if (path === '/api/record') return send(200, filterRecord(s));
+        return send(200, { state: s, frame: summarize(s), branch, replica: host });
       }
-
       if (path === '/api/csv') {
-        const branch = url.searchParams.get('branch') === 'fork' ? 'fork' : 'main';
-        const bk = branchKeys(branch);
-        const [rawState, rawHist] = await db.mget(bk[1], bk[4]);
-        if (!rawState) return send(404, { error: 'Branch unavailable' });
-        const state = JSON.parse(rawState);
-        const hist = rawHist ? JSON.parse(rawHist) : [];
-        res.setHeader('Content-Disposition', `attachment; filename="aeviternity-${branch}-t${state.tick}.csv"`);
-        return send(200, buildCsv(state, hist), 'text/csv');
+        const t = await readTape(db, branch);
+        if (!t) return answer(null);
+        res.setHeader('Content-Disposition', 'attachment; filename=events.csv');
+        return send(
+          200,
+          [
+            'tick,cosmic_year,event,subject,parent',
+            ...t.events.map((e) => [e.tick, e.year, e.kind, e.subject, e.parent].join(',')),
+          ].join('\n'),
+          'text/csv',
+        );
       }
-
-      if (/^\/api\/receipts\/[a-f0-9-]{12}$/.test(path)) {
-        const id = path.split('/').at(-1);
-        const rec = await db.get('receipt:' + id);
-        return rec ? send(200, rec) : send(404, { error: 'Unknown receipt' });
-      }
-
-      if (/^\/api\/studies\/[a-f0-9-]{10}$/.test(path)) {
-        const id = path.split('/').at(-1);
-        const st = await getStudy(db, id);
-        return st ? send(200, st) : send(404, { error: 'Unknown study' });
-      }
-
-      return send(404, { error: 'Unknown path' });
-    } catch {
+      if (/^\/api\/receipts\/[a-f0-9]{12}$/.test(path))
+        return answer(JSON.parse(await db.get('receipt:' + path.split('/').pop())));
+      if (/^\/api\/studies\/[a-f0-9]{12}$/.test(path))
+        return answer(await getStudy(db, path.split('/').pop()));
+      return answer(null);
+    } catch (err) {
+      console.warn('Request deferred', err.name);
       return send(503, { error: 'Storage unavailable' });
     }
   });
 }
-
 if (require.main === module) {
-  const role = process.env.ROLE || 'api';
-  const db = connect();
-  db.on('ready', async () => {
-    console.log('Redis connected', role, host);
-    if (role === 'worker') {
-      try {
-        await ensureBranch(db, 'main', 814);
-      } catch {}
-    }
-  });
+  const role = process.env.ROLE || 'api',
+    db = connect();
+  db.on('ready', () => console.log('Redis connected', role, host));
   db.on('close', () => console.warn('Redis disconnected, readiness withdrawn'));
-
   const listener = server(db, role).listen(Number(process.env.PORT || 8080), '0.0.0.0', () =>
     console.log('Listening', role, host),
   );
-
-  let stopping = false;
+  let stop = false,
+    work = 0;
   async function run() {
-    if (stopping) return;
+    if (stop) return;
     try {
       if (db.status === 'ready') {
-        const didStudy = await processOneStudyJob(db, host);
-        if (!didStudy) {
-          for (const branch of ['main', 'fork']) {
-            if (await advanceBranch(db, branch, host, Number(process.env.TICK_MS || 1400))) break;
+        await ensureBranch(db);
+        const due = await db.zrangebyscore('runs', 0, Date.now(), 'LIMIT', 0, 4);
+        const ms = Math.max(250, Number(process.env.TICK_MS || 1200));
+        for (const name of due) {
+          const ok = await advanceBranch(db, name, host, ms);
+          if (ok) {
+            await db.zadd('runs', Date.now() + ms, name);
+            break;
           }
         }
+        if (++work % 3 === 0) await processOneStudyJob(db, host);
       }
-    } catch (err) {
-      console.warn('Tick deferred', err.name);
+    } catch (e) {
+      console.warn('Tick deferred', e.name);
     }
-    setTimeout(run, 160 + Math.floor(Math.random() * 140));
+    setTimeout(run, 100 + Math.random() * 60);
   }
   if (role === 'worker') run();
-
   process.on('SIGTERM', () => {
-    stopping = true;
+    stop = true;
     listener.close(() => {
       db.disconnect();
       process.exit(0);
     });
   });
 }
-
 module.exports = { server, bundle };

@@ -1,25 +1,14 @@
-// Redis-backed distributed checkpoint store with Lua-fenced leases,
-// counterfactual branch forking, immutable receipts, and parallel study queue.
 const { randomUUID } = require('node:crypto');
 const Redis = require('ioredis');
-const {
-  DEFAULT_PARAMS,
-  createState,
-  applyCommand,
-  refreshSummary,
-  summarize,
-  csvHeader,
-  csvRow,
-} = require('./kernel');
-const { stepSystem, runTicks } = require('./clock');
-const { createStory, applyStoryCommand, stepStory } = require('./story');
-const { filterRecord } = require('./record');
-
-const BRANCHES = ['main', 'fork'];
-const VALID_BRANCH = new Set(BRANCHES);
+const { deflateRawSync, inflateRawSync } = require('node:zlib');
+const { createState, stepSystem, summarize, runTicks, actions, apply } = require('./clock');
+const { tape } = require('./record');
 const json = JSON.stringify;
-
-function connect(addr = process.env.REDIS_ADDR || '127.0.0.1:6379', prefix = 'aev2:') {
+const pack = (s) => deflateRawSync(json(s), { level: 1 }).toString('base64');
+const unpack = (x) => JSON.parse(inflateRawSync(Buffer.from(x, 'base64')));
+const valid = (name) => typeof name === 'string' && /^(main|[a-f0-9]{12})$/.test(name);
+const uid = () => randomUUID().replaceAll('-', '').slice(0, 12);
+function connect(addr = process.env.REDIS_ADDR || '127.0.0.1:6379', prefix = 'aev4:') {
   const [host, port] = addr.split(':');
   const db = new Redis({
     host,
@@ -34,422 +23,280 @@ function connect(addr = process.env.REDIS_ADDR || '127.0.0.1:6379', prefix = 'ae
   return db;
 }
 
-// Verify random lease token inside the atomic Redis commit so an expired worker cannot clobber newer state.
-const commitLua = `
-  if redis.call("GET", KEYS[1]) ~= ARGV[1] then return 0 end
-  redis.call("MSET", KEYS[2], ARGV[2], KEYS[3], ARGV[3], KEYS[6], ARGV[7])
-  if tonumber(ARGV[4]) > 0 then redis.call("LTRIM", KEYS[4], ARGV[4], -1) end
-  if ARGV[5] ~= "" then redis.call("SET", KEYS[5], ARGV[5]) end
-  redis.call("PSETEX", KEYS[1], ARGV[6], "cooldown")
-  return 1
-`;
-
-function branchKeys(name) {
-  return ['lease', 'state', 'view', 'inbox', 'history', 'tick', 'paused', 'speed', 'ckpts'].map(
-    (k) => `run:${name}:${k}`,
+const namespace = (name) => 'run:' + name + ':';
+const keys = (name) => ['state', 'tape', 'queue', 'lease', 'points'].map((f) => namespace(name) + f);
+async function install(db, name, s, log, parent = null) {
+  const [a, b] = keys(name);
+  const encoded = pack(s);
+  return db.eval(
+    `
+  if redis.call('exists',KEYS[1])==1 then return 0 end
+  redis.call('mset',KEYS[1],ARGV[1],KEYS[2],ARGV[2])
+  redis.call('zadd',KEYS[3],0,ARGV[3])
+  return 1`,
+    3,
+    a,
+    b,
+    'runs',
+    encoded,
+    json(tape(s, log, 'seed', false, parent)),
+    name,
   );
 }
-
-// Ensure initial t=0 state exists once on boot (starting from nothing!).
 async function ensureBranch(db, name = 'main', seed = 814) {
-  const keys = branchKeys(name);
-  const exists = await db.exists(keys[1]);
-  if (exists) return false;
-  const s = createState(seed, {}, name);
-  s.story = createStory(seed);
-  const frame = summarize(s);
-  const view = {
-    owner: 'seed',
-    branch: name,
-    state: s,
-    frame,
-    record: filterRecord(s),
-    time: Date.now(),
-    paused: false,
-    speed: 1,
-    stride: 1,
-  };
-  const set = await db.set(keys[1], json(s), 'NX');
-  if (!set) return false;
-  await db.mset(
-    keys[2], json(view),
-    keys[4], json([frame]),
-    keys[5], String(s.tick),
-    keys[6], '0',
-    keys[7], '1',
-  );
-  await db.hset(keys[8], '0', json(s));
-  return true;
+  if (!valid(name)) throw Error('Unknown run');
+  if (!(await db.exists(keys(name)[0]))) await install(db, name, createState(seed), []);
 }
-
-// Advance a branch by one tick if leased and not paused (or if queued commands/step exist).
-async function advanceBranch(db, name, owner, baseIntervalMs = 1500, beforeCommit) {
-  if (!VALID_BRANCH.has(name)) return false;
-  const keys = branchKeys(name);
-  const hasState = await db.exists(keys[1]);
-  if (!hasState) {
-    if (name === 'main') await ensureBranch(db, 'main', 814);
-    else return false;
+async function readTape(db, name) {
+  if (!valid(name)) return null;
+  return JSON.parse(await db.get(keys(name)[1]));
+}
+function replay(meta, target, base) {
+  if (!Number.isInteger(target) || target < 0 || target > meta.tick) throw Error('Outside run');
+  const s = base || createState(meta.seed);
+  const input = meta.log.filter((c) => c.at >= s.tick && c.at <= target);
+  for (const c of input) {
+    runTicks(s, c.at - s.tick);
+    apply(s, c);
   }
-
-  const [pausedRaw, speedRaw, mailLen] = await Promise.all([
-    db.get(keys[6]),
-    db.get(keys[7]),
-    db.llen(keys[3]),
-  ]);
-  const paused = pausedRaw === '1';
-  const speed = Math.max(1, Math.min(16, Number(speedRaw) || 1));
-
-  if (paused && mailLen === 0) return false;
-
-  const id = randomUUID();
-  const claimed = await db.eval(
-    `return redis.call("SET", KEYS[1], ARGV[1], "PX", 10000, "NX")`,
-    1,
-    keys[0],
-    id,
+  runTicks(s, target - s.tick);
+  return s;
+}
+async function snapshot(db, name, tick) {
+  if (!valid(name)) return null;
+  const [a, b, , , points] = keys(name);
+  const [state, meta] = await db.mget(a, b);
+  if (!state) return null;
+  const source = JSON.parse(meta);
+  if (tick === undefined || tick === source.tick) return unpack(state);
+  if (tick < 0 || tick > source.tick || !Number.isInteger(tick)) return null;
+  // A stored point includes earlier inputs. Replay only commands that had not
+  // been committed at that point, including paused actions at the same time.
+  const point = (await db.hkeys(points))
+    .map(Number)
+    .filter((v) => v <= tick)
+    .sort((x, y) => y - x)[0];
+  const raw = point && (await db.hget(points, String(point)));
+  if (!raw) return replay(source, tick);
+  const { world, count } = unpack(raw);
+  return replay({ ...source, log: source.log.slice(count) }, tick, world);
+}
+async function forkBranch(db, { fromBranch = 'main', tick, kind, params, seed } = {}) {
+  const source = await readTape(db, fromBranch);
+  if (!source) return null;
+  const at = tick ?? source.tick;
+  if (!Number.isInteger(at) || at < 0 || at > source.tick || (kind && !actions.includes(kind)))
+    return null;
+  const name = uid(),
+    fresh = Number.isSafeInteger(seed);
+  const s = fresh ? createState(seed) : replay(source, at);
+  const log = fresh ? [] : source.log.filter((c) => c.at <= at);
+  const parent = fresh ? null : { name: fromBranch, tick: at };
+  if (kind) {
+    const c = { at: s.tick, kind, params: params || {}, id: uid(), origin: name };
+    log.push(c);
+    apply(s, c);
+    if (s.receipts[c.id]?.status === 'rejected') return null;
+  }
+  await install(db, name, s, log, parent);
+  return { branch: name, parent, tick: s.tick };
+}
+async function enqueueCommand(db, name, cmd) {
+  if (!valid(name) || ![...actions, 'pause', 'step', 'fastforward'].includes(cmd.kind)) return null;
+  const [a, , queue] = keys(name),
+    id = uid();
+  const order = { id, kind: cmd.kind, params: cmd.params || {} };
+  const ok = await db.eval(
+    `
+  if redis.call('exists',KEYS[1])==0 or redis.call('llen',KEYS[2])>=64 then return 0 end
+  redis.call('rpush',KEYS[2],ARGV[1])
+  redis.call('set',KEYS[3],ARGV[2])
+  redis.call('zadd',KEYS[4],0,ARGV[3])
+  return 1`,
+    4,
+    a,
+    queue,
+    'receipt:' + id,
+    'runs',
+    json(order),
+    json({ id, status: 'queued', branch: name }),
+    name,
   );
-  if (!claimed) return false;
-
-  const [rawState, mailRaw, rawHist] = await Promise.all([
-    db.get(keys[1]),
-    db.lrange(keys[3], 0, 15),
-    db.get(keys[4]),
-  ]);
-  if (!rawState) return false;
-
-  const state = JSON.parse(rawState);
-  const mail = mailRaw.map((m) => JSON.parse(m));
-  let shouldStep = !paused;
-  const commands = [];
-  const receiptUpdates = [];
-  let nextPaused = paused;
-  let nextSpeed = speed;
-
-  for (const msg of mail) {
+  return ok ? { id, status: 'queued', branch: name } : null;
+}
+// A claim expires even if its process dies. No externally visible state,
+// checkpoint, queue acknowledgement or receipt precedes this token check.
+const commit = `
+if redis.call('get',KEYS[4])~=ARGV[1] then return 0 end
+redis.call('mset',KEYS[1],ARGV[2],KEYS[2],ARGV[3])
+redis.call('ltrim',KEYS[3],ARGV[4],-1)
+if ARGV[5]~='' then
+ redis.call('hset',KEYS[5],ARGV[6],ARGV[5])
+ if redis.call('hlen',KEYS[5])>10 then
+  local oldest=tonumber(ARGV[6])
+  for _,v in ipairs(redis.call('hkeys',KEYS[5])) do oldest=math.min(oldest,tonumber(v)) end
+  redis.call('hdel',KEYS[5],tostring(oldest))
+ end
+end
+for i=6,#KEYS do redis.call('set',KEYS[i],ARGV[i+2]) end
+redis.call('psetex',KEYS[4],ARGV[7],'rest')
+return 1`;
+async function advanceBranch(db, name, owner, ms = 1200, beforeCommit) {
+  const k = keys(name),
+    token = uid();
+  if (!(await db.set(k[3], token, 'PX', 12000, 'NX'))) return false;
+  const [[raw, t], messages] = await Promise.all([db.mget(k[0], k[1]), db.lrange(k[2], 0, 15)]);
+  if (!raw) return false;
+  const meta = JSON.parse(t),
+    s = unpack(raw);
+  const changed = [],
+    old = json(s.receipts);
+  if ((meta.paused || s.ended) && !messages.length) {
+    await db.eval(
+      `if redis.call('get',KEYS[1])==ARGV[1] then
+   if redis.call('llen',KEYS[2])==0 then redis.call('zadd',KEYS[3],ARGV[2],ARGV[3]) end
+   redis.call('del',KEYS[1]) end`,
+      3,
+      k[3],
+      k[2],
+      'runs',
+      token,
+      Date.now() + 15000,
+      name,
+    );
+    return false;
+  }
+  let advance = !meta.paused;
+  for (const msg of messages.map((x) => JSON.parse(x))) {
+    const p = msg.params;
     if (msg.kind === 'pause') {
-      nextPaused = Boolean(msg.params?.paused);
-      shouldStep = false;
-      continue;
+      meta.paused = Boolean(p.paused);
+      advance = false;
+    } else if (msg.kind === 'step' || msg.kind === 'fastforward') {
+      const ticks = msg.kind === 'step' ? 1 : Math.min(64, Math.max(1, Math.floor(+p.ticks || 1)));
+      runTicks(s, ticks);
+      advance = false;
+    } else if (!s.ended) {
+      const cmd = { ...msg, at: s.tick, origin: name };
+      meta.log.push(cmd);
+      apply(s, cmd);
     }
-    if (msg.kind === 'speed') {
-      nextSpeed = Math.max(1, Math.min(16, Number(msg.params?.speed) || 1));
-      continue;
-    }
-    if (msg.kind === 'step') {
-      shouldStep = true;
-      continue;
-    }
-    if (msg.kind === 'fastforward') {
-      const n = Math.max(1, Math.min(90, Number(msg.params?.ticks) || 40));
-      const before = state.tick;
-      const hist = rawHist ? JSON.parse(rawHist) : [];
-      for (let i = 0; i < n; i++) {
-        const f = stepSystem(state);
-        hist.push(f);
-        if (state.tick % 4 === 0) await db.hset(keys[8], String(state.tick), json(state));
-      }
-      const trimmed = hist.slice(-480);
-      if (msg.receiptId) receiptUpdates.push({ id: msg.receiptId, status: 'applied', fromTick: before, toTick: state.tick });
-      const view = {
-        owner,
-        branch: name,
-        state,
-        frame: summarize(state),
-        record: filterRecord(state),
-        time: Date.now(),
-        paused: nextPaused,
-        speed: nextSpeed,
-        stride: 1,
-      };
-      if (beforeCommit) await beforeCommit();
-      const ok = await db.eval(
-        commitLua,
-        6,
-        keys[0], keys[1], keys[2], keys[3], keys[4], keys[5],
-        id, json(state), json(view), mailRaw.length, json(trimmed), 250, state.tick,
+    if (!s.receipts[msg.id]) {
+      k.push('receipt:' + msg.id);
+      changed.push(
+        json({
+          id: msg.id,
+          branch: name,
+          tick: s.tick,
+          status: s.ended ? 'closed' : 'applied',
+          year: s.year,
+        }),
       );
-      if (ok) {
-        await db.mset(keys[6], nextPaused ? '1' : '0', keys[7], String(nextSpeed));
-        for (const r of receiptUpdates) await db.set(`receipt:${r.id}`, json(r));
-      }
-      return Boolean(ok);
-    }
-    commands.push(msg);
-    if (msg.receiptId) {
-      receiptUpdates.push({
-        id: msg.receiptId,
-        status: 'applied',
-        tick: state.tick,
-        kind: msg.kind,
-        params: msg.params ?? null,
-        target: msg.target ?? null,
-      });
     }
   }
-
-  let hist = rawHist ? JSON.parse(rawHist) : [summarize(state)];
-  let frame;
-  if (shouldStep) {
-    frame = stepSystem(state, commands);
-    hist.push(frame);
-    if (hist.length > 480) hist = hist.slice(-480);
-  } else {
-    for (const cmd of commands) applyCommand(state, cmd);
-    refreshSummary(state);
-    frame = summarize(state);
-  }
-
-  if (state.tick % 4 === 0 || commands.length > 0) {
-    await db.hset(keys[8], String(state.tick), json(state));
-    const ckptFields = await db.hkeys(keys[8]);
-    if (ckptFields.length > 64) {
-      const sorted = ckptFields.map(Number).sort((a, b) => a - b);
-      const drop = sorted.slice(0, sorted.length - 64).map(String);
-      if (drop.length) await db.hdel(keys[8], ...drop);
+  if (advance) stepSystem(s);
+  const prior = JSON.parse(old);
+  for (const [id, r] of Object.entries(s.receipts)) {
+    if (
+      json(prior[id]) !== json(r) &&
+      !meta.log.some((c) => c.id === id && c.origin && c.origin !== name)
+    ) {
+      k.push('receipt:' + id);
+      changed.push(json({ ...r, id, branch: name }));
     }
   }
-
-  const interval = Math.max(120, Math.round(baseIntervalMs / nextSpeed));
-  const view = {
-    owner,
-    branch: name,
-    state,
-    frame,
-    record: filterRecord(state),
-    time: Date.now(),
-    paused: nextPaused,
-    speed: nextSpeed,
-    stride: 1,
-  };
-
+  const checkpoint = s.tick % 64 === 0 ? pack({ world: s, count: meta.log.length }) : '';
+  const next = tape(s, meta.log, owner, meta.paused, meta.parent);
   if (beforeCommit) await beforeCommit();
   const ok = await db.eval(
-    commitLua,
-    6,
-    keys[0], keys[1], keys[2], keys[3], keys[4], keys[5],
-    id, json(state), json(view), mailRaw.length, json(hist), interval, state.tick,
+    commit,
+    k.length,
+    ...k,
+    token,
+    pack(s),
+    json(next),
+    messages.length,
+    checkpoint,
+    s.tick,
+    ms,
+    ...changed,
   );
-  if (ok) {
-    await db.mset(keys[6], nextPaused ? '1' : '0', keys[7], String(nextSpeed));
-    for (const r of receiptUpdates) {
-      await db.set(`receipt:${r.id}`, json({ ...r, appliedAtTick: state.tick }));
-    }
-    if (state.tick % 20 === 0 || commands.length > 0) {
-      console.log(name, 'tick', state.tick, 'regime', state.regime, 'tier', frame.maxTier, 'cmds', commands.length);
-    }
-  }
-  return Boolean(ok);
+  if (ok && s.tick % 50 === 0) console.log(name, owner, 'step', s.tick, 'gardens', s.nodes.length);
+  return !!ok;
 }
-
-async function enqueueCommand(db, branch, payload) {
-  if (!VALID_BRANCH.has(branch)) return { error: 'Unknown branch', status: 400 };
-  const receiptId = randomUUID().slice(0, 12);
-  const cmd = {
-    receiptId,
-    kind: String(payload.kind || ''),
-    target: Number.isInteger(payload.target) ? payload.target : undefined,
-    params: payload.params && typeof payload.params === 'object' ? payload.params : undefined,
-    queuedAt: Date.now(),
-  };
-  const allowed = new Set([
-    'perturb', 'barrier', 'scramble', 'focus', 'edge', 'relay', 'unlock', 'pause', 'speed', 'step', 'fastforward',
-    'ripples', 'supernova', 'comet', 'nudge_orbit', 'vent_heat', 'volcano', 'slow_o2', 'asteroid', 'solar', 'burn_coal', 'broadcast',
-  ]);
-  if (!allowed.has(cmd.kind)) return { error: 'Unsupported command kind', status: 400 };
-
-  const keys = branchKeys(branch);
-  if (cmd.kind === 'pause') {
-    await db.set(keys[6], cmd.params?.paused ? '1' : '0');
+async function createStudy(db, seed = 814, count = 6, ticks = 210) {
+  const id = uid(),
+    jobs = [];
+  for (let i = 0; i < Math.min(100, Math.max(1, count | 0)); i++) {
+    for (const treatment of ['control', 'inlet', 'scramble'])
+      jobs.push(
+        json({ id, seed: seed + i, treatment, ticks: Math.min(600, Math.max(100, ticks | 0)) }),
+      );
   }
-  if (cmd.kind === 'speed') {
-    await db.set(keys[7], String(Math.max(1, Math.min(16, Number(cmd.params?.speed) || 1))));
-  }
-  const len = await db.rpush(keys[3], json(cmd));
-  const receipt = {
-    id: receiptId,
-    branch,
-    status: 'queued',
-    kind: cmd.kind,
-    target: cmd.target ?? null,
-    params: cmd.params ?? null,
-    queueDepth: len,
-    queuedAt: cmd.queuedAt,
-  };
-  await db.set(`receipt:${receiptId}`, json(receipt));
-  return { receipt };
+  await db
+    .multi()
+    .set('study:' + id, json({ id, total: jobs.length }))
+    .zadd('work', ...jobs.flatMap((job) => [0, job]))
+    .exec();
+  return { id, total: jobs.length };
 }
-
-async function forkBranch(db, { fromBranch = 'main', tick = null, kind = null, params = null, seed = null, rewind = false } = {}) {
-  if (!VALID_BRANCH.has(fromBranch)) return { error: 'Unknown source branch', status: 400 };
-  const srcKeys = branchKeys(fromBranch);
-  let raw = null;
-  if (Number.isInteger(tick)) {
-    raw = await db.hget(srcKeys[8], String(tick));
-    if (!raw && rewind) {
-      const keys = (await db.hkeys(srcKeys[8])).map(Number).filter((n) => Number.isInteger(n) && n <= tick).sort((a, b) => a - b);
-      if (keys.length) raw = await db.hget(srcKeys[8], String(keys[keys.length - 1]));
-    }
-  }
-  const currentRaw = await db.get(srcKeys[1]);
-  if (!raw) raw = currentRaw;
-  if (!raw) return { error: 'Source branch not initialized', status: 404 };
-
-  const srcState = JSON.parse(currentRaw || raw);
-  let state = JSON.parse(raw);
-  if (!state.story) state.story = createStory(state.seed);
-  if (rewind && Number.isInteger(tick) && tick >= 0 && state.tick > tick) {
-    const replay = createState(srcState.seed, srcState.params, 'fork');
-    replay.story = createStory(srcState.seed);
-    if (tick > 0) runTicks(replay, Math.min(200, tick));
-    state = replay;
-  }
-  const forkState = seed
-    ? { ...createState(seed, state.params, 'fork'), story: createStory(seed) }
-    : { ...state, branch: 'fork', parent: { branch: fromBranch, tick: state.tick, kind } };
-  if (kind) {
-    const handled = applyStoryCommand(forkState, { kind, params });
-    if (!handled) applyCommand(forkState, { kind, params });
-    stepStory(forkState);
-    refreshSummary(forkState);
-  }
-  const frame = summarize(forkState);
-  const fk = branchKeys('fork');
-  const view = {
-    owner: 'fork',
-    branch: 'fork',
-    state: forkState,
-    frame,
-    record: filterRecord(forkState),
-    time: Date.now(),
-    paused: false,
-    speed: 1,
-    stride: 1,
-  };
-  await db.mset(
-    fk[1], json(forkState),
-    fk[2], json(view),
-    fk[4], json([frame]),
-    fk[5], String(forkState.tick),
-    fk[6], '0',
-    fk[7], '1',
+async function processOneStudyJob(db, owner, beforeCommit) {
+  const now = Date.now(),
+    deadline = now + 15000;
+  const job = await db.eval(
+    `
+ local jobs=redis.call('zrangebyscore',KEYS[1],'-inf',ARGV[1],'LIMIT',0,1)
+ if #jobs==0 then return nil end
+ redis.call('zadd',KEYS[1],ARGV[2],jobs[1])
+ return jobs[1]`,
+    1,
+    'work',
+    now,
+    deadline,
   );
-  await db.del(fk[3], fk[0], fk[8]);
-  await db.hset(fk[8], String(forkState.tick), json(forkState));
-  const id = randomUUID().slice(0, 12);
-  const receipt = { id, branch: 'fork', status: 'forked', fromBranch, fromTick: state.tick, kind, params };
-  await db.set(`receipt:${id}`, json(receipt));
-  return { receipt, frame };
-}
-
-async function resetMain(db, seed = 814) {
-  const mk = branchKeys('main');
-  const fk = branchKeys('fork');
-  await db.del(...mk, ...fk);
-  await ensureBranch(db, 'main', seed);
-  const receiptId = randomUUID().slice(0, 12);
-  const receipt = { id: receiptId, branch: 'main', status: 'reset', seed, tick: 0 };
-  await db.set(`receipt:${receiptId}`, json(receipt));
-  return { receipt };
-}
-
-const STUDY_TREATMENTS = [
-  { name: 'control', kind: null, params: null },
-  { name: 'pass_severed', kind: 'barrier', params: { open: false } },
-  { name: 'cues_scrambled', kind: 'scramble', params: { scrambled: true } },
-];
-
-async function createStudy(db, seedStart = 814, count = 12, ticks = 75) {
-  const studyId = randomUUID().slice(0, 10);
-  const n = Math.max(3, Math.min(24, Number(count) || 12));
-  const t = Math.max(40, Math.min(95, Number(ticks) || 75));
-  const total = n * STUDY_TREATMENTS.length;
-  await db.hset(`study:${studyId}:meta`, {
-    id: studyId,
-    seedStart: String(seedStart),
-    count: String(n),
-    ticks: String(t),
-    total: String(total),
-    done: '0',
-    createdAt: String(Date.now()),
-  });
-  const jobs = [];
-  for (let i = 0; i < n; i++) {
-    for (const tr of STUDY_TREATMENTS) {
-      jobs.push(json({ studyId, seed: seedStart + i, treatment: tr.name, kind: tr.kind, params: tr.params, ticks: t }));
+  if (!job) return false;
+  const { id, seed, treatment, ticks } = JSON.parse(job);
+  const s = createState(seed);
+  let applied = false;
+  while (s.tick < ticks && !s.ended) {
+    if (!applied && s.world?.mat.length && treatment !== 'control') {
+      apply(s, { kind: treatment });
+      applied = true;
     }
+    stepSystem(s);
   }
-  await db.rpush('study:queue', ...jobs);
-  return { id: studyId, total, count: n, ticks: t };
+  if (beforeCommit) await beforeCommit();
+  return !!(await db.eval(
+    `
+ if tonumber(redis.call('zscore',KEYS[1],ARGV[1]))~=tonumber(ARGV[2]) then return 0 end
+ redis.call('hset',KEYS[2],ARGV[3],ARGV[4])
+ redis.call('zrem',KEYS[1],ARGV[1])
+ return 1`,
+    2,
+    'work',
+    'study:' + id + ':results',
+    job,
+    deadline,
+    seed + ':' + treatment,
+    json({ owner, seed, treatment, applied, ...summarize(s) }),
+  ));
 }
-
-async function processOneStudyJob(db, workerId) {
-  const raw = await db.lpop('study:queue');
-  if (!raw) return false;
-  const job = JSON.parse(raw);
-  const s = createState(job.seed, {}, job.treatment);
-  runTicks(s, Math.min(55, job.ticks));
-  if (job.kind) applyCommand(s, { kind: job.kind, params: job.params });
-  const rem = Math.max(0, job.ticks - 55);
-  if (rem > 0) runTicks(s, rem);
-  const f = summarize(s);
-  const result = {
-    seed: job.seed,
-    treatment: job.treatment,
-    worker: workerId,
-    occupiedWells: f.occupiedWells,
-    activeWells: f.activeWells,
-    maxTier: f.maxTier,
-    knowledge: f.knowledge,
-    semInfo: f.semInfo,
-    Neff: f.Neff,
-    coopFrac: f.coopFrac,
-    csv: csvRow(s, f),
-  };
-  await db.hset(`study:${job.studyId}:results`, `${job.seed}:${job.treatment}`, json(result));
-  await db.hincrby(`study:${job.studyId}:meta`, 'done', 1);
-  return true;
+async function getStudy(db, id) {
+  const meta = JSON.parse(await db.get('study:' + id));
+  if (!meta) return null;
+  const results = Object.values(await db.hgetall('study:' + id + ':results')).map((x) => JSON.parse(x));
+  return { ...meta, done: results.length, results };
 }
-
-async function getStudy(db, studyId) {
-  const meta = await db.hgetall(`study:${studyId}:meta`);
-  if (!meta || !meta.id) return null;
-  const rawResults = await db.hvals(`study:${studyId}:results`);
-  const results = rawResults.map((x) => JSON.parse(x));
-  return {
-    id: meta.id,
-    seedStart: Number(meta.seedStart),
-    count: Number(meta.count),
-    ticks: Number(meta.ticks),
-    total: Number(meta.total),
-    done: results.length,
-    results,
-    header: csvHeader(),
-  };
-}
-
-function buildCsv(state, histFrames = []) {
-  const rows = [csvHeader()];
-  if (histFrames.length) {
-    for (const f of histFrames) rows.push(csvRow(state, f));
-  } else {
-    rows.push(csvRow(state));
-  }
-  return rows.join('\n');
-}
-
 module.exports = {
-  BRANCHES,
-  DEFAULT_PARAMS,
   connect,
-  branchKeys,
   ensureBranch,
+  readTape,
+  snapshot,
   advanceBranch,
   enqueueCommand,
   forkBranch,
-  resetMain,
+  replay,
   createStudy,
   processOneStudyJob,
   getStudy,
-  buildCsv,
 };

@@ -2,433 +2,483 @@
 <html lang="en">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
-    <title>Aeviternity</title>
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Aeviternity · The long witness</title>
     <style>
+      * {
+        box-sizing: border-box;
+      }
       :root {
-        --fg: #fff7e3;
-        --fg-dim: #dbe8e4bd;
-        --glass: #0c1b2699;
-        --glass-hi: #142c3bcc;
-        --line: #d9e9e330;
-        --gold: #ffcf72;
-        --teal: #7ee3cb;
-        --coral: #f06e5c;
-        --sans: 'Segoe UI', system-ui, -apple-system, sans-serif;
-        --mono: 'Cascadia Mono', ui-monospace, Consolas, monospace;
+        color-scheme: dark;
+        --milk: #fff5d9;
+        --mint: #8dead1;
+        --gold: #ffd185;
+        --edge: #b8e0e338;
+        --deep: #071224;
+        --mono: 'Cascadia Mono', Consolas, monospace;
       }
-      * { box-sizing: border-box; }
-      [hidden] { display: none !important; }
-      html, body {
+      body {
         margin: 0;
-        width: 100%;
-        height: 100%;
+        background: #050e20;
+        color: var(--milk);
+        font:
+          15px/1.5 'Segoe UI',
+          system-ui,
+          sans-serif;
         overflow: hidden;
-        background: #060d18;
-        color: var(--fg);
-        font: 14px/1.45 var(--sans);
-        -webkit-font-smoothing: antialiased;
-        user-select: none;
       }
-      canvas#stage {
+      #stage,
+      .shade {
         position: fixed;
         inset: 0;
         width: 100%;
         height: 100%;
-        display: block;
         image-rendering: pixelated;
-        image-rendering: crisp-edges;
-        cursor: default;
         touch-action: none;
       }
-      canvas#stage.dragging { cursor: grabbing; }
-      canvas#stage.pointing { cursor: pointer; }
-      canvas#stage.targeting { cursor: crosshair; }
-      #fade-veil {
-        position: fixed;
-        inset: 0;
-        background: #060d18;
-        opacity: 0;
-        pointer-events: none;
-        z-index: 5;
-        transition: opacity 280ms ease;
+      #stage {
+        cursor: crosshair;
       }
-      #fade-veil.on { opacity: 0.72; }
-
-      /* Minimal floating chrome — zero sidebars, zero drawers, zero tables */
-      .hud { position: fixed; z-index: 10; pointer-events: none; }
-      .hud > *, .pill { pointer-events: auto; }
-
-      #hud-tl {
-        top: 16px;
-        left: 18px;
+      .shade {
+        pointer-events: none;
+        background: linear-gradient(
+          #020918bd,
+          transparent 20%,
+          transparent 53%,
+          #030b1a36 67%,
+          #020916ed 100%
+        );
+      }
+      button {
+        font: inherit;
+        color: inherit;
+        cursor: pointer;
+        background: transparent;
+        border: 1px solid transparent;
+        border-radius: 6px;
+        padding: 8px 11px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 7px;
+        white-space: nowrap;
+      }
+      button:hover,
+      button[aria-pressed='true'] {
+        background: #101f31dd;
+        border-color: var(--edge);
+        color: var(--gold);
+      }
+      button:focus-visible {
+        outline: 2px solid var(--mint);
+      }
+      svg {
+        width: 19px;
+        height: 19px;
+        fill: none;
+        stroke: currentColor;
+        stroke-width: 1.6;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+      }
+      header,
+      footer {
+        position: fixed;
+        left: 3.8vw;
+        right: 3.8vw;
         display: flex;
         align-items: center;
         gap: 10px;
-        text-shadow: 0 2px 12px #050f18dd, 0 1px 2px #000000aa;
       }
-      #hud-tl svg { width: 22px; height: 22px; flex: none; filter: drop-shadow(0 1px 4px #0008); }
-      .title-stack { display: flex; flex-direction: column; gap: 1px; }
-      .title-row { display: flex; align-items: center; gap: 7px; }
-      #title-name {
-        font: 700 13px/1 var(--mono);
-        letter-spacing: 0.14em;
-        text-transform: uppercase;
-        color: #fff6dc;
+      header {
+        top: 4vh;
+        text-shadow: 0 3px 5px #0007;
       }
-      #title-meta {
-        font: 500 12px/1.2 var(--mono);
-        color: var(--fg-dim);
-        font-variant-numeric: tabular-nums;
+      #logo {
+        height: 39px;
+        width: 39px;
+        stroke: none;
+        fill: var(--gold);
       }
-      .dot {
-        width: 6px;
-        height: 6px;
-        border-radius: 50%;
-        background: var(--teal);
-        box-shadow: 0 0 7px var(--teal);
-        flex: none;
+      h1 {
+        font: normal clamp(16px, 1.6vw, 27px) Georgia;
+        letter-spacing: 0.22em;
+        margin: 0;
       }
-      .dot.down { background: var(--coral); box-shadow: 0 0 7px var(--coral); }
-
-      #hud-tr {
-        top: 16px;
-        right: 18px;
-        display: flex;
-        align-items: center;
-        gap: 7px;
+      .fill {
+        flex: 1;
       }
-      .pill {
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        gap: 6px;
-        height: 32px;
-        padding: 0 12px;
-        border-radius: 999px;
-        background: var(--glass);
-        border: 1px solid var(--line);
-        color: var(--fg);
-        font: 600 11.5px/1 var(--mono);
-        cursor: pointer;
+      header button {
+        font-size: 14px;
+        color: #f4f2e3;
+      }
+      #runs,
+      #guide,
+      #eye {
+        background: #0614298c;
+        border-color: #d9efe42f;
         backdrop-filter: blur(8px);
-        transition: background 140ms, border-color 140ms;
       }
-      .pill:hover { background: var(--glass-hi); border-color: #fff5; }
-      .pill.active { background: #fff5dc; color: #10242c; border-color: #fff5dc; }
-      .pill.icon { width: 32px; padding: 0; }
-      .pill svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.9; }
-
-      /* Centerpiece: one single evocative narrative line + Era Timeline capsule */
-      #timeline-wrap {
+      #eye[aria-pressed='true'] {
+        color: var(--mint);
+        border-color: #80c5b8;
+      }
+      #caption {
         position: fixed;
-        left: 50%;
-        bottom: 18px;
-        transform: translateX(-50%);
-        width: min(760px, calc(100vw - 28px));
-        z-index: 10;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 8px;
+        left: 3.8vw;
+        bottom: clamp(112px, 15vh, 175px);
+        max-width: min(540px, 80vw);
+        text-shadow: 0 2px 12px #020713;
         pointer-events: none;
       }
-      #story-line {
-        pointer-events: none;
-        text-align: center;
-        max-width: 640px;
-        padding: 3px 12px;
-        font: 500 13.5px/1.35 var(--sans);
-        color: #fff8e8;
-        text-shadow: 0 2px 14px #040d15f2, 0 1px 4px #040d15cc;
-        letter-spacing: 0.01em;
-      }
-      #timeline-bar {
+      #caption button {
         pointer-events: auto;
-        width: 100%;
-        display: flex;
-        align-items: center;
-        gap: 12px;
-        padding: 8px 12px 8px 8px;
-        border-radius: 999px;
-        background: var(--glass);
-        border: 1px solid var(--line);
-        backdrop-filter: blur(12px);
-        box-shadow: 0 10px 34px #030a1266;
-      }
-      #btn-play {
-        width: 34px;
-        height: 34px;
-        flex: none;
-        border: 0;
-        border-radius: 50%;
-        background: var(--gold);
-        color: #16232b;
-        font: 700 12px/1 var(--sans);
-        cursor: pointer;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-        transition: transform 110ms, background 120ms;
-      }
-      #btn-play:hover { background: #ffe29f; transform: scale(1.04); }
-
-      #era-track {
-        position: relative;
-        flex: 1;
-        height: 38px;
-        display: flex;
-        align-items: center;
-        cursor: pointer;
-      }
-      .rail {
-        position: absolute;
-        left: 18px;
-        right: 18px;
-        top: 13px;
-        height: 2px;
-        background: #ffffff2a;
-        border-radius: 2px;
-      }
-      #rail-fill {
-        position: absolute;
-        left: 18px;
-        top: 13px;
-        height: 2px;
-        width: 0;
-        background: linear-gradient(90deg, #f3a954, #ffe192);
-        box-shadow: 0 0 8px #ffcf7288;
-        border-radius: 2px;
-        transition: width 320ms ease;
-      }
-      #rail-fork {
-        position: absolute;
-        left: 18px;
-        top: 17px;
-        height: 1.5px;
-        width: 0;
-        background: var(--teal);
-        opacity: 0.78;
-        border-radius: 2px;
-        pointer-events: none;
-      }
-      .eras {
-        position: relative;
-        width: 100%;
-        height: 38px;
-        display: flex;
-        justify-content: space-between;
-        align-items: flex-start;
-        z-index: 2;
-      }
-      .era {
-        width: 36px;
-        height: 38px;
-        background: transparent;
-        border: 0;
-        padding: 10px 0 0;
-        margin: 0;
-        cursor: pointer;
-        display: flex;
-        flex-direction: column;
-        align-items: center;
-        gap: 6px;
-        color: #dbe8e47a;
-        font: 600 9.5px/1 var(--mono);
-        letter-spacing: 0.04em;
-        transition: color 140ms;
-      }
-      .era i {
-        display: block;
-        width: 8px;
-        height: 8px;
-        border-radius: 50%;
-        flex: none;
-        background: #172b38;
-        border: 1.5px solid #ffffff45;
-        transition: transform 140ms, background 140ms, border-color 140ms, box-shadow 140ms;
-      }
-      .era.reached { color: #e8f0edcc; }
-      .era.reached i { background: #f3c168; border-color: #fff3cf; }
-      .era.current { color: #fff8df; }
-      .era.current i {
-        transform: scale(1.38);
-        background: #fff7dc;
-        border-color: var(--gold);
-        box-shadow: 0 0 12px #ffcf72dd;
-      }
-      .era:hover { color: #fff9e6; }
-      .era:hover i { transform: scale(1.28); border-color: #fff; }
-
-      #btn-reset {
-        width: 30px;
-        height: 30px;
-        flex: none;
-        border: 0;
-        border-radius: 50%;
-        background: transparent;
-        color: var(--fg-dim);
-        font: 600 15px/1 var(--sans);
-        cursor: pointer;
-        display: inline-flex;
-        align-items: center;
-        justify-content: center;
-      }
-      #btn-reset:hover { background: #ffffff1f; color: var(--fg); }
-
-      /* Tiny cursor-anchored context menu (right-click anywhere) */
-      #ctx-menu {
-        position: fixed;
-        z-index: 30;
-        min-width: 196px;
-        padding: 5px;
-        border-radius: 11px;
-        background: #0c1c28ed;
-        border: 1px solid #d9e9e33d;
-        backdrop-filter: blur(14px);
-        box-shadow: 0 14px 38px #02080ea8;
-        display: flex;
-        flex-direction: column;
-        gap: 2px;
-      }
-      #ctx-menu .ctx-head {
-        padding: 5px 10px 4px;
-        font: 700 10px/1.2 var(--mono);
-        letter-spacing: 0.09em;
-        text-transform: uppercase;
-        color: var(--gold);
-      }
-      #ctx-menu button {
         text-align: left;
-        background: transparent;
+        padding: 0;
         border: 0;
-        border-radius: 7px;
-        padding: 7px 10px;
-        color: #f3f7f4;
-        font: 500 12.5px/1.2 var(--sans);
-        cursor: pointer;
+        white-space: normal;
+        justify-content: start;
       }
-      #ctx-menu button:hover { background: #ffffff1f; color: #fff; }
-      #ctx-menu button.sep { border-top: 1px solid #ffffff1c; border-radius: 0 0 7px 7px; margin-top: 2px; padding-top: 8px; }
-
-      /* Tiny floating whisper card (left-click a creature, cottage, spire, or distant star) */
-      #whisper {
-        position: fixed;
-        z-index: 20;
-        max-width: 248px;
-        padding: 9px 12px;
-        border-radius: 10px;
-        background: #0d1f2de8;
-        border: 1px solid #ffcf724d;
-        backdrop-filter: blur(10px);
-        box-shadow: 0 10px 28px #02080e88;
-      }
-      #whisper strong {
-        display: block;
-        font: 700 11px/1.2 var(--mono);
-        letter-spacing: 0.07em;
-        text-transform: uppercase;
+      #date,
+      .tag,
+      #clock,
+      #float,
+      #toast,
+      #readout {
+        font: 13px/1.45 var(--mono);
         color: var(--gold);
-        margin-bottom: 3px;
+        letter-spacing: 0.055em;
       }
-      #whisper p {
-        margin: 0;
-        font: 400 12px/1.38 var(--sans);
-        color: #e6efec;
+      #date,
+      .tag {
+        text-transform: uppercase;
+        font-size: 12px;
+        letter-spacing: 0.14em;
       }
-      #whisper .w-btns {
-        display: flex;
-        gap: 5px;
-        margin-top: 7px;
+      h2 {
+        font: normal clamp(29px, 3.15vw, 56px)/1.1 Georgia;
+        margin: 8px 0 12px;
+        letter-spacing: -0.026em;
+        text-wrap: balance;
       }
-      #whisper .w-btns button {
+      #readout {
+        color: #d2eae9;
+        letter-spacing: 0.01em;
+        font-size: 14px;
+      }
+      footer {
+        bottom: 3.8vh;
+        gap: 18px;
+      }
+      #play {
+        background: var(--gold);
+        color: #0c1b2c;
+        border-radius: 50%;
+        width: 44px;
+        height: 44px;
+        flex: none;
+      }
+      #play svg {
+        fill: currentColor;
+      }
+      #rail {
+        position: relative;
         flex: 1;
-        padding: 4px 6px;
-        border-radius: 6px;
-        border: 1px solid var(--line);
-        background: #ffffff14;
-        color: var(--fg);
-        font: 600 11px/1.1 var(--mono);
+        height: 66px;
+        touch-action: none;
+      }
+      #rail canvas {
+        width: 100%;
+        height: 100%;
         cursor: pointer;
       }
-      #whisper .w-btns button:hover { background: #ffffff2a; }
-
-      #hover-tip {
-        position: fixed;
-        z-index: 15;
+      #clock {
+        font-size: 12px;
+        position: absolute;
+        bottom: -7px;
+        right: 0;
+        color: #bccecf;
         pointer-events: none;
-        padding: 4px 9px;
-        border-radius: 6px;
-        background: #091620dc;
-        border: 1px solid var(--line);
-        font: 600 11px/1.25 var(--mono);
-        color: #fff6dc;
-        white-space: nowrap;
-        backdrop-filter: blur(6px);
       }
-
-      @media (max-width: 720px) {
-        #hud-tl { top: 12px; left: 12px; gap: 6px; }
-        #hud-tl svg { width: 19px; height: 19px; }
-        #title-name { font-size: 11px; letter-spacing: 0.1em; }
-        #title-meta { font-size: 10.5px; }
-        #hud-tr { top: 12px; right: 12px; gap: 5px; }
-        #timeline-wrap { bottom: 12px; width: calc(100vw - 16px); gap: 6px; }
-        #story-line { font-size: 12px; }
-        #timeline-bar { gap: 8px; padding: 6px 8px 6px 6px; }
-        #btn-play { width: 30px; height: 30px; }
-        .era span { font-size: 8px; letter-spacing: 0; }
-        .era:nth-child(even) span { display: none; }
+      #edge {
+        color: var(--mint);
+        font: 14px var(--mono);
+      }
+      #edge:before {
+        content: '';
+        height: 7px;
+        width: 7px;
+        border-radius: 50%;
+        background: currentColor;
+        box-shadow: 0 0 8px currentColor;
+      }
+      #tools {
+        position: fixed;
+        right: 3.8vw;
+        bottom: 15vh;
+        display: grid;
+        background: #08152a80;
+        border: 1px solid var(--edge);
+        border-radius: 7px;
+      }
+      #tools button {
+        font: 20px var(--mono);
+        min-height: 37px;
+      }
+      #float,
+      #toast,
+      #menu,
+      #help {
+        position: fixed;
+        z-index: 3;
+        background: #081426ed;
+        border: 1px solid var(--edge);
+        border-radius: 9px;
+        box-shadow: 0 12px 48px #01051050;
+        backdrop-filter: blur(12px);
+      }
+      #float {
+        padding: 6px 10px;
+        pointer-events: none;
+        max-width: 85vw;
+      }
+      #toast {
+        top: 13vh;
+        left: 50%;
+        transform: translateX(-50%);
+        padding: 10px 15px;
+        max-width: min(88vw, 480px);
+        text-align: center;
+        color: var(--milk);
+        pointer-events: none;
+      }
+      #menu {
+        padding: 15px;
+        width: min(312px, 93vw);
+        max-height: 68dvh;
+        overflow: auto;
+        font-size: 14px;
+      }
+      #menu button:not(.close),
+      #help button:not(.close) {
+        color: var(--mint);
+        text-align: left;
+        justify-content: start;
+        padding: 8px 5px;
+        width: 100%;
+        white-space: normal;
+      }
+      .close {
+        float: right;
+        color: #bcd3dd;
+        font-size: 20px;
+        line-height: 1;
+        padding: 4px 7px;
+      }
+      h3 {
+        font: normal 24px/1.22 Georgia;
+        margin: 4px 0 10px;
+      }
+      p {
+        margin: 6px 0 12px;
+        color: #cddce1;
+      }
+      #help {
+        color: var(--milk);
+        max-width: min(490px, 94vw);
+        max-height: 82dvh;
+        padding: 27px;
+      }
+      #help::backdrop {
+        background: #03091788;
+      }
+      #help strong {
+        color: var(--gold);
+      }
+      #boot {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-content: center;
+        background: var(--deep);
+        color: var(--gold);
+        font: 13px var(--mono);
+        letter-spacing: 0.2em;
+        pointer-events: none;
+      }
+      [hidden] {
+        display: none !important;
+      }
+      @media (max-width: 730px) {
+        header,
+        footer {
+          gap: 4px;
+        }
+        header {
+          top: 2.4vh;
+        }
+        h1 {
+          font-size: 14px;
+          letter-spacing: 0.11em;
+        }
+        #logo {
+          width: 27px;
+        }
+        button {
+          padding: 7px;
+        }
+        header span {
+          display: none;
+        }
+        #date {
+          font-size: 10px;
+        }
+        #readout {
+          font-size: 12px;
+        }
+        #play {
+          width: 35px;
+          height: 35px;
+        }
+        #clock {
+          font-size: 10px;
+        }
+        #edge {
+          font-size: 12px;
+        }
+        #caption {
+          bottom: 14vh;
+          max-width: 77vw;
+        }
+        #tools button {
+          font-size: 16px;
+          padding: 6px;
+        }
+        footer {
+          bottom: 2vh;
+        }
+        #toast {
+          width: max-content;
+        }
+        #runs {
+          font-size: 12px;
+        }
+      }
+      @media (max-height: 560px) {
+        #caption {
+          bottom: 72px;
+        }
+        footer {
+          bottom: 7px;
+        }
+        h2 {
+          font-size: 26px;
+          margin: 1px 0;
+        }
+        #tools {
+          bottom: 80px;
+        }
+        header {
+          top: 12px;
+        }
       }
     </style>
   </head>
   <body>
-    <canvas id="stage" aria-label="Aeviternity living pixel-art dioramas"></canvas>
-    <div id="fade-veil"></div>
-
-    <div id="hud-tl" class="hud">
-      <svg viewBox="0 0 24 24" aria-hidden="true">
-        <rect x="10" y="1" width="4" height="5" fill="#ffcf72" />
-        <rect x="10" y="18" width="4" height="5" fill="#ffcf72" />
-        <rect x="1" y="10" width="5" height="4" fill="#ffcf72" />
-        <rect x="18" y="10" width="5" height="4" fill="#ffcf72" />
-        <rect x="6" y="6" width="12" height="12" fill="#1d444d" stroke="#7ee3cb" stroke-width="1.4" />
-        <rect x="9" y="9" width="6" height="6" fill="#fff5cf" />
+    <canvas
+      id="stage"
+      aria-label="A continuous pixel universe. Click an object to follow it, right-click or long press for actions."
+    ></canvas>
+    <div class="shade"></div>
+    <header>
+      <svg id="logo" viewBox="0 0 36 36">
+        <path
+          d="M16 0h4v9h-4zM16 27h4v9h-4zM0 16h9v4H0zm27 0h9v4h-9zM5 5h5v5H5zm21 0h5v5h-5zM5 26h5v5H5zm21 0h5v5h-5zM10 10h4v4h-4zm12 0h4v4h-4zM10 22h4v4h-4zm12 0h4v4h-4z"
+        />
+        <path fill="#fff8d9" d="M16 10h4v6h6v4h-6v6h-4v-6h-6v-4h6z" />
       </svg>
-      <div class="title-stack">
-        <div class="title-row">
-          <span id="title-name">Aeviternity</span>
-          <span class="dot" id="conn-dot" title="Connected"></span>
-        </div>
-        <span id="title-meta">380 kyr · Recombination</span>
-      </div>
-    </div>
-
-    <div id="hud-tr" class="hud">
-      <button id="btn-branch" class="pill" hidden title="Switch between Main and Fork timelines">Main</button>
-      <button id="btn-lens" class="pill icon" title="Toggle Finite View (horizon &amp; fossil loss)">
-        <svg viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>
+      <h1>AEVITERNITY</h1>
+      <div class="fill"></div>
+      <button id="eye" title="Observe received evidence" aria-label="Finite view" aria-pressed="false">
+        <svg viewBox="0 0 24 24">
+          <path d="M2 12Q12 -3 22 12Q12 27 2 12Z" />
+          <circle cx="12" cy="12" r="3" /></svg
+        ><span>Finite view</span>
       </button>
+      <button id="runs" aria-label="Histories">
+        <svg viewBox="0 0 24 24">
+          <path d="M6 19V5M6 14Q18 14 18 5" />
+          <circle cx="6" cy="4" r="2" />
+          <circle cx="6" cy="20" r="2" />
+          <circle cx="18" cy="4" r="2" /></svg
+        ><span id="branch">Histories</span>
+      </button>
+      <button id="guide" title="Field guide" aria-label="Open field guide">
+        <svg viewBox="0 0 24 24">
+          <path d="M12 6Q7 3 2 5V20Q7 18 12 21Q17 18 22 20V5Q17 3 12 6V21" />
+        </svg>
+      </button>
+    </header>
+    <div id="caption">
+      <div id="date"></div>
+      <button id="inspect" title="Inspect this event"><h2 id="headline"></h2></button>
+      <div id="readout"></div>
     </div>
-
-    <div id="timeline-wrap">
-      <div id="story-line">Electrons bind to protons. A 3,000 K fog snaps clear into dark space.</div>
-      <div id="timeline-bar">
-        <button id="btn-play" aria-label="Pause">Ⅱ</button>
-        <div id="era-track" aria-label="Cosmic timeline">
-          <div class="rail"></div>
-          <div id="rail-fill"></div>
-          <div id="rail-fork"></div>
-          <div class="eras" id="era-list"></div>
-        </div>
-        <button id="btn-reset" title="Restart at Genesis">↺</button>
+    <div id="tools">
+      <button id="in" aria-label="Zoom in">+</button
+      ><button id="center" aria-label="Release focus">◎</button
+      ><button id="out" aria-label="Zoom out">−</button>
+    </div>
+    <footer>
+      <button id="play" aria-label="Pause observation"></button>
+      <div id="rail">
+        <canvas
+          id="track"
+          tabindex="0"
+          aria-label="Recorded history. Click a mark to revisit an event."
+        ></canvas>
+        <div id="clock"></div>
       </div>
-    </div>
-
-    <div id="ctx-menu" hidden></div>
-    <div id="whisper" hidden></div>
-    <div id="hover-tip" hidden></div>
-
+      <button id="edge" title="Follow the latest computed state">Live</button>
+    </footer>
+    <div id="float" hidden></div>
+    <div id="toast" hidden></div>
+    <aside id="menu" hidden></aside>
+    <dialog id="help">
+      <button class="close" onclick="this.closest('dialog').close()">×</button>
+      <div class="tag">Field guide</div>
+      <h3>What survives its makers?</h3>
+      <p>
+        Follow a trace from the hot universe to a particular shore. Some worlds stay silent. Others
+        learn to send what they remember beyond their star.
+      </p>
+      <p>
+        <strong>Click</strong> a body, colony, animal or signal. Follow the object or trace its
+        ancestry. Click the title for the current discovery. Click empty space to pull back.
+      </p>
+      <p>
+        <strong>Right-click or hold</strong> to compare one changed condition. A new history begins at
+        that exact instant. The paired strand follows the original. Once a transmitter exists, it can
+        also send physical cargo or a message.
+      </p>
+      <p>
+        <strong>The timeline</strong> follows discoveries. Its spacing expands brief events so you can
+        see them. Reviewing history leaves the workers running. Live rejoins the frontier. Space holds
+        the camera. The arrow keys move one observation. Hold Shift with an arrow to find the next
+        or previous recorded event.
+      </p>
+      <p>
+        <strong>Finite view</strong> reveals received signals and preserved remains. Mark an expectation
+        and wait for evidence. Clicking the eye again returns to the model.
+      </p>
+      <p>
+        This is a conditional simulation. Cooling uses an approximate expansion model. Clouds and shore
+        seasons are representative samples. The origin of life, complex body plans and settlements have
+        explicit starting assumptions. A learned forecast cannot establish sentience.
+      </p>
+      <button id="csv">Export the event history ↗</button>
+    </dialog>
+    <div id="boot">RESOLVING FIRST LIGHT</div>
     <script>
       /*CODE*/
     </script>
