@@ -4,4 +4,4 @@ metadata:
   name: aeviternity
 data:
   REDIS_ADDR: redis:6379
-  TICK_MS: "2000"
+  TICK_MS: "800"
