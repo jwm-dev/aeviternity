@@ -314,6 +314,8 @@ async function restartGenesis() {
 function closeMenus() {
   $('ctx-menu').hidden = true;
   $('whisper').hidden = true;
+  $('hover-tip').hidden = true;
+  ui.hoveredWell = null;
 }
 
 function showCtxMenu(x, y, heading, items) {
