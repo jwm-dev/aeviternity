@@ -1,14 +1,16 @@
-// Submit matched runs to the workers. A seed that never develops a mat
-// stays in the report, but is excluded from the exposed-pair comparison.
+// Submit matched runs to workers for Aeviternity 5 treatments.
+// Retains sterile, lifeless, and uneventful seeds and reports physical age alongside outcomes.
 const { setTimeout: delay } = require('node:timers/promises');
 const endpoint = process.argv[2] || 'http://127.0.0.1:18787';
+
 async function get(path, options) {
   const r = await fetch(endpoint + '/api/' + path, options);
   if (!r.ok) throw Error('Study request failed ' + r.status);
   return r.json();
 }
+
 async function study() {
-  const settings = { seed: 814, count: 100, ticks: 210 };
+  const settings = { seed: 814, count: 20, ticks: 550 };
   const { id, total } = await get('study', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -23,34 +25,28 @@ async function study() {
     if (data.done === total) break;
   }
   if (data.done !== total) throw Error('Incomplete study ' + id);
-  const index = new Map(data.results.map((row) => [row.seed + '/' + row.treatment, row]));
-  if (index.size !== total) throw Error('Duplicate observation');
+  const byGroup = {};
+  for (const r of data.results) {
+    (byGroup[r.treatment] ??= []).push(r);
+  }
+  const median = (arr) => {
+    const s = arr.slice().sort((a, b) => a - b);
+    return s.length ? s[Math.floor(s.length / 2)] : null;
+  };
   const summary = {};
-  for (const group of ['inlet', 'scramble']) {
-    const rows = data.results.filter((r) => r.applied && r.treatment === group);
-    const compared = rows.map((row) => [row, index.get(row.seed + '/control')]);
+  for (const [group, rows] of Object.entries(byGroup)) {
     summary[group] = {
-      exposed: rows.length,
-      changedColonyCounts: compared.filter(([a, b]) => a.mat !== b.mat).length,
-      changedHouseholdCounts: compared.filter(([a, b]) => a.population !== b.population).length,
-      withGardens: rows.filter((r) => r.gardens > 0).length,
-      controlsWithGardens: compared.filter(([, b]) => b.gardens > 0).length,
+      total: rows.length,
+      applied: rows.filter((r) => r.applied).length,
+      medianAgeGyr: Number(((median(rows.map((r) => r.year)) || 0) / 1e9).toFixed(2)),
+      withLife: rows.filter((r) => r.everLived).length,
+      withMantling: rows.filter((r) => r.mantle?.allEarned).length,
+      deadCenter: rows.filter((r) => r.mantle?.deadCenter).length,
     };
   }
-  console.log(
-    JSON.stringify(
-      {
-        settings,
-        id,
-        workers: [...new Set(data.results.map((r) => r.owner))],
-        summary,
-        results: data.results.sort((a, b) => a.seed - b.seed || a.treatment.localeCompare(b.treatment)),
-      },
-      null,
-      2,
-    ),
-  );
+  console.log(JSON.stringify({ settings, id, summary, results: data.results }, null, 2));
 }
+
 study().catch((e) => {
   console.error(e);
   process.exitCode = 1;

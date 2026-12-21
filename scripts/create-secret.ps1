@@ -1,5 +1,6 @@
+param([string]$Cluster="aevum")
 $ErrorActionPreference = 'Stop'
-if ((kubectl config current-context) -ne 'kind-aevum') { throw 'Select kind-aevum first' }
+if ((kubectl config current-context) -ne "kind-$Cluster") { throw 'Select the requested Kind cluster first' }
 $bytes = New-Object byte[] 32
 $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
 try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }

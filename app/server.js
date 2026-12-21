@@ -1,4 +1,4 @@
-// Stateless HTTP API + worker entrypoint for Aeviternity 4.0.
+// Stateless HTTP API + worker entrypoint for Aeviternity 5.
 const http = require('node:http');
 const { hostname } = require('node:os');
 const { gzipSync } = require('node:zlib');
@@ -15,11 +15,24 @@ const {
   processOneStudyJob,
   getStudy,
 } = require('./store');
-const { summarize } = require('./clock');
-const { filterRecord } = require('./record');
+const { summarize, generateChoices, observeFrom, filterRecord } = require('./sim');
+
 const host = hostname();
+
 function bundle() {
-  const parts = ['kernel', 'clock', 'record', 'web/render', 'web/ui'].map(
+  const parts = [
+    'core',
+    'cosmos',
+    'biosphere',
+    'society',
+    'galaxy',
+    'mantle',
+    'record',
+    'sim',
+    'web/audio',
+    'web/render',
+    'web/ui',
+  ].map(
     (name) =>
       'modules["./' +
       name +
@@ -28,12 +41,13 @@ function bundle() {
       '\n};',
   );
   const src =
-    '(()=>{const modules={},cache={};function load(n){if(!cache[n]){const m={exports:{}};cache[n]=m;modules[n](m,load)}return cache[n].exports}' +
+    '(()=>{const modules={},cache={};function norm(from,req){if(!req.startsWith("."))return req;const base=from.split("/").slice(0,-1).filter((p)=>p&&p!==".");for(const p of req.split("/")){if(p==="."||!p)continue;if(p==="..")base.pop();else base.push(p)}return "./"+base.join("/")}function makeReq(from){return (r)=>load(norm(from,r))}function load(n){if(!cache[n]){if(!modules[n])throw Error("Missing module: "+n);const m={exports:{}};cache[n]=m;modules[n](m,makeReq(n))}return cache[n].exports}' +
     parts.join('\n') +
     "load('./web/ui')})();";
   return readFileSync(__dirname + '/web/index.html', 'utf8').replace('/*CODE*/', () => src);
 }
-async function readJsonBody(req, maxBytes = 2048) {
+
+async function readJsonBody(req, maxBytes = 4096) {
   const ct = String(req.headers['content-type'] || '')
     .split(';')[0]
     .trim()
@@ -49,6 +63,22 @@ async function readJsonBody(req, maxBytes = 2048) {
   } catch {
     return { error: 'Invalid JSON', status: 400 };
   }
+}
+
+function parseObserver(str) {
+  if (!str || str === 'aevum') return null;
+  if (str === 'finite') return { kind: 'finite' };
+  const parts = str.split(':');
+  if (parts[0] === 'region' && Number.isInteger(Number(parts[1]))) {
+    return { kind: 'region', id: Number(parts[1]) };
+  }
+  if (parts[0] === 'animal' && parts.length === 3) {
+    return { kind: 'animal', worldId: Number(parts[1]), id: Number(parts[2]) };
+  }
+  if (parts[0] === 'machine' && parts.length === 3) {
+    return { kind: 'machine', worldId: Number(parts[1]), id: Number(parts[2]) };
+  }
+  return null;
 }
 
 function server(db, role = 'api') {
@@ -80,27 +110,43 @@ function server(db, role = 'api') {
       const branch = url.searchParams.get('branch') || 'main';
       const answer = (v, status = 200) =>
         v ? send(status, v) : send(404, { error: 'Unavailable run or action' });
+
       if (req.method === 'POST') {
         const parsed = await readJsonBody(req);
         if (parsed.error) return send(parsed.status, { error: parsed.error });
         const b = parsed.data;
         if (!b || typeof b !== 'object') return send(400, { error: 'Invalid data' });
-        if (path === '/api/intervene')
+        if (path === '/api/intervene') {
           return answer(await enqueueCommand(db, b.branch || 'main', b), 202);
+        }
+        if (path === '/api/preview') {
+          const s = await snapshot(db, b.branch || 'main', b.tick);
+          if (!s) return answer(null);
+          return send(200, {
+            branch: b.branch || 'main',
+            tick: s.tick,
+            choice: generateChoices(s, b.target || null),
+          });
+        }
         if (path === '/api/fork' || path === '/api/new') {
-          if ((await db.zcard('runs')) >= 28)
+          if ((await db.zcard('runs')) >= 28) {
             return send(409, {
               error: 'Local run capacity reached. Existing histories remain intact.',
             });
-          const opts = path === '/api/new' ? { seed: Number.isSafeInteger(b.seed) ? b.seed : 814 } : b;
+          }
+          const opts =
+            path === '/api/new'
+              ? { seed: Number.isSafeInteger(b.seed) ? b.seed : 816, options: b.options || {} }
+              : b;
           return answer(await forkBranch(db, opts), 201);
         }
         if (path === '/api/study') {
           if ((await db.zcard('work')) > 300) return send(429, { error: 'Study queue busy' });
-          return answer(await createStudy(db, Number(b.seed) || 814, b.count, b.ticks), 202);
+          return answer(await createStudy(db, Number(b.seed) || 816, b.count, b.ticks), 202);
         }
         return send(404, { error: 'Unknown route' });
       }
+
       if (req.method !== 'GET') return send(405, { error: 'Unsupported method' });
       if (path === '/') return send(200, html, 'text/html');
       if (path === '/favicon.ico') return send(204, '');
@@ -121,7 +167,7 @@ function server(db, role = 'api') {
           studyQueue: await db.zcard('work'),
         });
       }
-      if (path === '/api/record' || path === '/api/state') {
+      if (path === '/api/record' || path === '/api/observe' || path === '/api/state') {
         const s = await snapshot(
           db,
           branch,
@@ -129,6 +175,10 @@ function server(db, role = 'api') {
         );
         if (!s) return answer(null);
         if (path === '/api/record') return send(200, filterRecord(s));
+        if (path === '/api/observe') {
+          const obs = parseObserver(url.searchParams.get('observer'));
+          return send(200, observeFrom(s, obs));
+        }
         return send(200, { state: s, frame: summarize(s), branch, replica: host });
       }
       if (path === '/api/csv') {
@@ -138,16 +188,21 @@ function server(db, role = 'api') {
         return send(
           200,
           [
-            'tick,cosmic_year,event,subject,parent',
-            ...t.events.map((e) => [e.tick, e.year, e.kind, e.subject, e.parent].join(',')),
+            'tick,cosmic_year,event,subject,parent,scale,basis',
+            ...t.events.map((e) =>
+              [e.tick, e.year, e.kind, e.subject, e.parent ?? '', e.scale, e.basis].join(','),
+            ),
           ].join('\n'),
           'text/csv',
         );
       }
-      if (/^\/api\/receipts\/[a-f0-9]{12}$/.test(path))
-        return answer(JSON.parse(await db.get('receipt:' + path.split('/').pop())));
-      if (/^\/api\/studies\/[a-f0-9]{12}$/.test(path))
+      if (/^\/api\/receipts\/[a-f0-9]{12}$/.test(path)) {
+        const raw = await db.get('receipt:' + path.split('/').pop());
+        return answer(raw ? JSON.parse(raw) : null);
+      }
+      if (/^\/api\/studies\/[a-f0-9]{12}$/.test(path)) {
         return answer(await getStudy(db, path.split('/').pop()));
+      }
       return answer(null);
     } catch (err) {
       console.warn('Request deferred', err.name);
@@ -155,16 +210,17 @@ function server(db, role = 'api') {
     }
   });
 }
+
 if (require.main === module) {
-  const role = process.env.ROLE || 'api',
-    db = connect();
+  const role = process.env.ROLE || 'api';
+  const db = connect();
   db.on('ready', () => console.log('Redis connected', role, host));
   db.on('close', () => console.warn('Redis disconnected, readiness withdrawn'));
   const listener = server(db, role).listen(Number(process.env.PORT || 8080), '0.0.0.0', () =>
     console.log('Listening', role, host),
   );
-  let stop = false,
-    work = 0;
+  let stop = false;
+  let work = 0;
   async function run() {
     if (stop) return;
     try {
@@ -195,4 +251,5 @@ if (require.main === module) {
     });
   });
 }
+
 module.exports = { server, bundle };

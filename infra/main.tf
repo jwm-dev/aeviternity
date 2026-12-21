@@ -13,9 +13,14 @@ variable "kubeconfig" {
   default = "~/.kube/config"
 }
 
+variable "cluster" {
+  type    = string
+  default = "aevum"
+}
+
 provider "kubernetes" {
   config_path    = pathexpand(var.kubeconfig)
-  config_context = "kind-aevum"
+  config_context = "kind-${var.cluster}"
 }
 
 resource "kubernetes_resource_quota_v1" "budget" {
