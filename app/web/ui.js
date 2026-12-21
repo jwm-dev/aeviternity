@@ -1,111 +1,129 @@
-const { paint, framing, pick } = require('./web/render');
-const { createState, stepSystem, apply, summarize, alive, routes, cost } = require('./clock');
-const { first, clamp, distance } = require('./kernel');
-const { filterRecord, tape } = require('./record');
+// Interaction controller for Aeviternity 5 ("One gesture, three meanings").
+const { ancestry, disk } = require('../galaxy');
+const { formatAge, clamp, firstEvent } = require('../core');
+const {
+  createState,
+  stepSystem,
+  runTicks,
+  apply,
+  primaryWorld,
+  generateChoices,
+  nextDt,
+  tape,
+} = require('../sim');
+const { init, autoScale, paint, pick } = require('./render');
+const audio = require('./audio');
+
 const $ = (id) => document.getElementById(id);
 const local = location.protocol === 'file:';
-const prefix = 'aev4.';
+const PREFIX = 'aev5.1.';
+const params = new URLSearchParams(location.search);
+
 const saved = (k) => {
   try {
-    return JSON.parse(localStorage.getItem(prefix + k));
+    return JSON.parse(localStorage.getItem(PREFIX + k));
   } catch {
     return null;
   }
 };
 const save = (k, v) => {
   try {
-    localStorage.setItem(prefix + k, JSON.stringify(v));
+    localStorage.setItem(PREFIX + k, JSON.stringify(v));
   } catch {}
 };
-const view = { zoom: 1, pan: [0, 0], focus: null, lens: false };
-let branch = saved('branch') || 'main',
-  meta,
-  state,
-  other = null,
-  otherMeta = null,
-  playing = true,
-  latest = false,
-  online = false;
-let t = 0,
-  at = 0,
-  frame = 0,
-  locus = 0,
-  start = 0,
-  prior = 0,
-  last = 0,
-  elapsed = 0,
-  wait = 0,
-  notice,
-  press,
-  point,
-  held = false,
-  busy = false;
-let watch = null,
-  prediction = saved('prediction'),
-  pin = null,
-  viewPosition = null;
+
+// State
+let branch = saved('branch') || 'main';
+if (branch === 'preview') branch = 'main';
+let meta = null;
+let state = null;
+let otherMeta = null;
+let otherState = null;
+let observerRef = null; // null | { kind:'region', id } | { kind:'animal', worldId, id } | { kind:'machine', worldId, id } | { kind:'finite' }
+let cameraMode = null; // null (auto) | { mode, sysId?, worldId? }
+let preview = null;
+let playing = true;
+let liveFollow = false;
+let online = true;
+let at = 0;
+let t = 0;
+let lastMs = 0;
+let accum = 0;
+let lastEventId = 0;
+let captionTimer = null;
+let noticeTimer = null;
+let pressTimer = null;
+let pressOrigin = null;
+let heldTouch = false;
+let busy = false;
 const snapshots = new Map();
-function say(msg, ms = 3600) {
-  $('toast').textContent = msg;
-  $('toast').hidden = false;
-  clearTimeout(notice);
-  notice = setTimeout(() => ($('toast').hidden = true), ms);
+const localRuns = {};
+
+function notice(msg, ms = 3200) {
+  const el = $('notice');
+  el.textContent = msg;
+  el.hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = setTimeout(() => (el.hidden = true), ms);
 }
-const fmt = (n) => Math.round(n).toLocaleString('en-US');
-function years(y) {
-  if (y === 0) return 'Hot origin';
-  if (y < 1 / 365) return fmt(y * 525960) + ' min';
-  if (y < 1) return fmt(y * 365) + ' days';
-  if (y < 1e4) return fmt(y) + ' years';
-  if (y < 1e6) return (y / 1e3).toFixed(1) + ' kyr';
-  if (y < 1e9) return (y / 1e6).toFixed(2) + ' Myr';
-  return (y / 1e9).toFixed(3) + ' Gyr';
+
+function showCaption(title, detail, persist = false) {
+  const cap = $('caption');
+  $('headline').textContent = title || '';
+  $('readout').textContent = detail || '';
+  cap.classList.toggle('silent', !title);
+  clearTimeout(captionTimer);
+  if (title && !persist) {
+    captionTimer = setTimeout(() => cap.classList.add('silent'), 6200);
+  }
 }
-function date(s) {
-  const home = first(s, 'orbit') || first(s, 'village');
-  return home
-    ? years(home.year) +
-        ' · +' +
-        fmt(s.year - home.year) +
-        ' yr since ' +
-        (home.kind === 'orbit' ? 'launch of the nursery' : 'settlement')
-    : years(s.year) + (s.year ? ' since the hot origin' : '');
-}
-function close() {
+
+function hideMenu() {
   $('menu').hidden = true;
-  $('float').hidden = true;
+  preview = null;
+  $('paths').replaceChildren();
 }
-function menu(x, y, title, desc, rows = []) {
-  close();
+
+function openMenu(x, y, title, desc, items = []) {
+  hideMenu();
   const m = $('menu');
   m.replaceChildren();
-  const add = (tag, value) => {
-    const e = document.createElement(tag);
-    e.textContent = value;
-    m.append(e);
-    return e;
+  const add = (tag, text, cls) => {
+    const el = document.createElement(tag);
+    el.textContent = text;
+    if (cls) el.className = cls;
+    m.append(el);
+    return el;
   };
-  const b = add('button', '×');
-  b.className = 'close';
-  b.onclick = close;
+  const close = add('button', '×', 'close-x');
+  close.onclick = hideMenu;
   add('h3', title);
   if (desc) add('p', desc);
-  for (const [label, run] of rows) {
-    const btn = add('button', label);
+  for (const [label, sub, fn] of items) {
+    const btn = add('button', '', 'menu-item');
+    const left = document.createElement('span');
+    left.textContent = label;
+    btn.append(left);
+    if (sub) {
+      const right = document.createElement('small');
+      right.textContent = sub;
+      btn.append(right);
+    }
     btn.onclick = async () => {
-      close();
+      hideMenu();
       try {
-        await run();
+        await fn();
       } catch (e) {
-        say(e.message);
+        notice(e.message);
       }
     };
   }
   m.hidden = false;
-  m.style.left = clamp(x + 14, 12, innerWidth - m.offsetWidth - 12) + 'px';
-  m.style.top = clamp(y + 12, 12, innerHeight - m.offsetHeight - 12) + 'px';
+  m.style.left = clamp(x + 12, 10, innerWidth - m.offsetWidth - 10) + 'px';
+  m.style.top = clamp(y + 12, 10, innerHeight - m.offsetHeight - 10) + 'px';
 }
-async function request(path, body) {
+
+async function api(path, body) {
   const r = await fetch('/api/' + path, {
     signal: AbortSignal.timeout(15000),
     ...(body
@@ -113,835 +131,1066 @@ async function request(path, body) {
       : {}),
   });
   const data = await r.json();
-  if (!r.ok) throw Error(data.error || 'Waiting for the observatory');
+  if (!r.ok) throw Error(data.error || 'Observatory unavailable');
   return data;
 }
-const localRuns = {};
+
 function checkpoint(s) {
   if (s.tick % 40 !== 0) return;
-  if (snapshots.size >= 32 && !snapshots.has(s.tick)) snapshots.delete(snapshots.keys().next().value);
+  if (snapshots.size >= 24 && !snapshots.has(s.tick)) {
+    snapshots.delete(snapshots.keys().next().value);
+  }
   snapshots.set(s.tick, structuredClone(s));
 }
-function build(m, tick, cache = false) {
-  let s = createState(m.seed);
-  if (cache) {
-    const index = Array.from(snapshots.keys())
-      .filter((x) => x <= tick)
+
+function replayTo(m, targetTick, useCache = false) {
+  let s = createState(m.seed, m.options || {});
+  if (useCache) {
+    const cached = Array.from(snapshots.keys())
+      .filter((k) => k <= targetTick)
       .sort((a, b) => b - a)[0];
-    if (index !== undefined) s = structuredClone(snapshots.get(index));
-    else for (const cmd of m.log) if (!cmd.at) apply(s, cmd);
-  } else for (const cmd of m.log) if (!cmd.at) apply(s, cmd);
-  while (s.tick < tick && !s.ended) {
-    advance(s, m);
-    if (cache) checkpoint(s);
+    if (cached !== undefined) s = structuredClone(snapshots.get(cached));
+  }
+  const cmds = (m.log || []).filter((c) => c.at >= s.tick && c.at <= targetTick);
+  for (const c of cmds) {
+    while (s.tick < c.at && !s.ended) {
+      stepSystem(s);
+      if (useCache) checkpoint(s);
+    }
+    apply(s, c);
+  }
+  while (s.tick < targetTick && !s.ended) {
+    stepSystem(s);
+    if (useCache) checkpoint(s);
   }
   return s;
 }
-function advance(s, m) {
-  stepSystem(s);
-  for (const c of m.log) if (c.at === s.tick) apply(s, c);
-}
-function localRun(id) {
+
+function getLocalRun(id, seed = 816, options = {}) {
   if (!localRuns[id]) {
     let m = saved('run.' + id);
-    if (!m) {
-      const s = createState(814);
+    if (!m || m.schema !== 'aevum/5') {
+      const s = createState(seed, options);
+
+      runTicks(s, 110);
+      localRuns[id] = { s };
       m = tape(s, [], 'browser', false, null);
+      save('run.' + id, m);
+      const ids = saved('ids') || [];
+      if (!ids.includes(id)) save('ids', [...ids, id]);
     }
-    localRuns[id] = { m, s: build(m, m.tick) };
+    localRuns[id] = { m, s: localRuns[id]?.s || replayTo(m, m.tick) };
   }
   return localRuns[id];
 }
-async function get(id) {
-  return local ? localRun(id).m : request('tape?branch=' + id);
-}
-function localCommit(id, s, log, parent) {
+
+function commitLocal(id, s, log, parent = null) {
   const m = tape(s, log, 'browser', false, parent);
-  localRuns[id] = { s, m };
+  localRuns[id] = { m, s };
   save('run.' + id, m);
   const ids = saved('ids') || ['main'];
   if (!ids.includes(id)) save('ids', [...ids, id]);
   return m;
 }
-const short = (id) => (id === 'main' ? 'Origin' : 'Branch ' + id.slice(0, 4));
-function release() {
-  view.focus = null;
-  view.zoom = 1;
-  view.pan = [0, 0];
-  pin = null;
-  viewPosition = null;
-  watch = null;
-  close();
+
+async function fetchMeta(id) {
+  if (local) return getLocalRun(id).m;
+  return api('tape?branch=' + id);
 }
-function seek(tick, hold = true, keep = false) {
-  if (!meta) return;
-  if (hold) {
-    playing = false;
-    latest = false;
+
+async function startFreshRun(seed, options = {}) {
+  const id = local
+    ? crypto.randomUUID().replaceAll('-', '').slice(0, 12)
+    : (await api('new', { seed, options })).branch;
+  if (local) {
+    const s = createState(seed, options);
+    runTicks(s, 110);
+    commitLocal(id, s, [], null);
   }
-  if (!keep) release();
-  const target = clamp(Math.round(tick), 0, meta.tick);
-  state = build(meta, target, true);
-  other = otherMeta ? build(otherMeta, Math.min(target, otherMeta.tick)) : null;
-  if (otherMeta && other.year !== state.year) alignPair();
-  at = target;
-  locus = framing(state);
-  elapsed = 0;
-  save('position.' + branch, at);
-  hud();
+  await enterBranch(id, 0, null);
+  cameraMode = null;
+  observerRef = null;
+  notice('New universe · seed ' + seed);
 }
-function alignPair() {
-  if (!otherMeta) return;
-  if (!other || other.year > state.year) other = build(otherMeta, 0);
-  while (other.tick < otherMeta.tick && !other.ended && other.year < state.year - 0.00000001) {
-    const before = other.year;
-    const dt = require('./clock').nextDt(other);
-    if (before + dt > state.year + 1e-6) break;
-    advance(other, otherMeta);
+
+async function forkWithAction(action, label = '') {
+  if (!state || !meta) return;
+  const from = branch;
+  const tick = state.tick;
+  let newId;
+  if (local) {
+    newId = crypto.randomUUID().replaceAll('-', '').slice(0, 12);
+    const s = replayTo(meta, tick);
+    const log = (meta.log || []).filter((c) => c.at <= tick);
+    if (action?.kind) {
+      const cmd = { at: tick, kind: action.kind, params: action.params || {}, id: newId };
+      apply(s, cmd);
+      log.push(cmd);
+    }
+    // Continue sibling forward in standalone mode for immediate comparison
+    runTicks(s, 22);
+    commitLocal(newId, s, log, { name: from, tick });
+  } else {
+    const res = await api('fork', {
+      fromBranch: from,
+      tick,
+      kind: action?.kind,
+      params: action?.params || {},
+    });
+    newId = res.branch;
   }
+  await enterBranch(newId, tick, from);
+  notice(label ? 'Forked · ' + label : 'History split. Click lower strand to compare.');
 }
-async function enter(name, tick, compare) {
+
+async function enterBranch(name, tick = null, pairName = undefined) {
   busy = true;
   try {
-    const m = await get(name);
-    const pair = compare ?? m.parent?.name;
-    const m2 = pair && pair !== name ? await get(pair) : null;
+    const m = await fetchMeta(name);
+    const pair = pairName !== undefined ? pairName : m.parent?.name || null;
+    const m2 = pair && pair !== name ? await fetchMeta(pair).catch(() => null) : null;
     branch = name;
     meta = m;
     otherMeta = m2 ? { ...m2, name: pair } : null;
     online = true;
-    latest = false;
-    save('branch', name);
     snapshots.clear();
-    seek(tick ?? saved('position.' + name) ?? 0, false);
+    state = null;
+    otherState = null;
+    lastEventId = 0;
+    observerRef = null;
+    cameraMode = null;
+    hideMenu();
+    save('branch', name);
+    const target = tick !== null ? tick : (saved('pos.' + name) ?? 0);
+    seek(target, false);
     playing = true;
-    if (!start) {
-      frame = locus;
-      start = 1;
-    }
-    $('boot').hidden = true;
   } finally {
     busy = false;
   }
 }
-async function sync() {
-  if (busy) return;
-  const name = branch;
-  try {
-    if (!meta) {
-      await enter(branch);
-      return;
-    }
-    const m = await get(name);
-    const baseline = otherMeta && (await get(otherMeta.name));
-    if (name !== branch || busy) return;
-    if (baseline) otherMeta = { ...baseline, name: otherMeta.name };
-    online = true;
-    const changed = m.log.length !== meta.log.length;
-    meta = m;
-    if (changed) {
-      snapshots.clear();
-      seek(at, false, true);
-    }
-    if (otherMeta && other && other.year < state.year) alignPair();
-    if (latest && m.tick > at && playing && $('menu').hidden && !$('help').open) {
-      while (state.tick < m.tick && !state.ended) {
-        advance(state, m);
-        checkpoint(state);
-      }
-      at = state.tick;
-      locus = framing(state);
-      elapsed = 0;
-      save('position.' + branch, at);
-      if (otherMeta) alignPair();
-    }
-    if (prediction && prediction.branch === branch && state.tick > prediction.at) {
-      const hit = filterRecord(state).signals.find(
-        (a) => a.site === prediction.site && a.sent > prediction.year,
+
+function seek(tick, hold = true) {
+  if (!meta) return;
+  if (hold) {
+    playing = false;
+    liveFollow = false;
+  }
+  const target = clamp(Math.round(tick), 0, meta.tick);
+  hideMenu();
+  if (hold) {
+    observerRef = null;
+    cameraMode = null;
+  }
+  if (state && target === state.tick + 1) {
+    stepSystem(state);
+    for (const c of meta.log) if (c.at === target) apply(state, c);
+    checkpoint(state);
+  } else state = replayTo(meta, target, true);
+  if (
+    observerRef?.kind === 'animal' &&
+    !state.worlds[observerRef.worldId]?.animals.some((a) => a.id === observerRef.id)
+  )
+    observerRef = null;
+  if (otherMeta) {
+    if (!otherState || otherState.year > state.year || target < at) otherState = replayTo(otherMeta, 0);
+    while (!otherState.ended && otherState.tick < otherMeta.tick) {
+      const within = Object.values(otherState.worlds).some(
+        (w) => w.localSec < 72 && w.animals.some((a) => a.focal),
       );
-      if (hit) {
-        say(
-          'A signal arrived from S' +
-            hit.site +
-            '. Your prediction was ' +
-            (prediction.yes ? 'correct.' : 'revised.'),
-          5500,
-        );
-        prediction = null;
-        save('prediction', null);
-      } else if (state.year > prediction.until) {
-        say('No reply within the observation window. The source remains uncertain.', 5500);
-        prediction = null;
-        save('prediction', null);
-      }
-    }
-    hud();
-  } catch (e) {
-    online = false;
-    if (!meta) {
-      $('boot').textContent = 'Reconnecting to the observatory…';
-      branch = 'main';
+      if (
+        within
+          ? otherState.year === state.year && otherState.tick >= target
+          : otherState.year + nextDt(otherState) > state.year
+      )
+        break;
+      stepSystem(otherState);
+      for (const c of otherMeta.log) if (c.at === otherState.tick) apply(otherState, c);
     }
   }
-}
-function historyMenu() {
-  const el = $('runs').getBoundingClientRect();
-  const options = [];
-  if (otherMeta)
-    options.push([
-      'View the other history',
-      async () => {
-        const n = otherMeta.name;
-        await enter(n, at, branch);
-        playing = false;
-      },
-    ]);
-  if (branch !== 'main') options.push(['Return to origin', () => enter('main')]);
-  options.push([
-    'Browse saved runs',
-    async () => {
-      const ids = local ? saved('ids') || ['main'] : await request('runs');
-      menu(
-        el.x,
-        el.y,
-        'Saved histories',
-        'Every fork keeps its parent intact.',
-        ids.map((n) => [short(n) + (n === branch ? ' · current' : ''), () => enter(n)]),
-      );
-    },
-  ]);
-  options.push(['New independent universe', () => fork(null, true)]);
-  menu(
-    el.x,
-    el.y,
-    short(branch),
-    otherMeta
-      ? 'Paired with ' + short(otherMeta.name) + ' at the closest earlier observation.'
-      : 'Right-click a place to follow an alternative from that moment.',
-    options,
-  );
-}
-async function fork(kind, fresh = false) {
-  const from = branch,
-    tick = state.tick;
-  const body = fresh ? { seed: Math.floor(Math.random() * 1e8) } : { fromBranch: branch, tick, kind };
-  let id;
-  if (local) {
-    id = crypto.randomUUID().replaceAll('-', '').slice(0, 12);
-    const s = fresh ? createState(body.seed) : structuredClone(state);
-    const log = fresh ? [] : meta.log.filter((c) => c.at <= tick);
-    if (kind) {
-      const cmd = { kind, at: tick, id };
-      apply(s, cmd);
-      log.push(cmd);
-    }
-    localCommit(id, s, log, fresh ? null : { name: branch, tick });
-  } else id = (await request(fresh ? 'new' : 'fork', body)).branch;
-  await enter(id, fresh ? 0 : tick, fresh ? null : from);
-  say(
-    fresh
-      ? 'A new independent history begins.'
-      : 'Both histories continue. Click the second strand to compare.',
-  );
-}
-function witness(e, x, y) {
-  if (!e) return;
-  const parent = state.events.find((a) => a.id === e.parent);
-  const items = [];
-  if (parent)
-    items.push([
-      'Earlier cause · ' + parent.title,
-      () => {
-        seek(parent.tick);
-        witness(parent, x, y);
-      },
-    ]);
-  const child = meta.events.find((a) => a.parent === e.id);
-  if (child && !view.lens)
-    items.push([
-      'Later consequence · ' + child.title,
-      () => {
-        seek(child.tick);
-        witness(child, x, y);
-      },
-    ]);
-  items.push([
-    'Follow from here',
-    () => {
-      seek(e.tick);
-      playing = true;
-    },
-  ]);
-  menu(x, y, e.title, dateAt(e) + ' · ' + e.basis + ' · ' + e.detail, items);
-}
-const dateAt = (e) => years(e.year) + (e.year ? ' after the hot origin' : '');
-function inspect(hit, x, y) {
-  if (!hit) {
-    release();
-    return;
-  }
-  const rows = [];
-  if (hit.parent)
-    rows.push([
-      'Trace its history',
-      () =>
-        witness(
-          state.events.find((e) => e.id === hit.parent),
-          x,
-          y,
-        ),
-    ]);
-  if (hit.id[0] === 'n' && view.lens)
-    rows.push(
-      ['Predict a signal', () => predict(+hit.id.slice(1), true)],
-      ['Predict silence', () => predict(+hit.id.slice(1), false)],
-    );
-  if (hit.cell !== undefined || hit.id.startsWith('n') || hit.id === 'device') {
-    rows.push([
-      'Follow this thread',
-      () => {
-        pin = hit;
-        view.focus = hit.id;
-        view.zoom = hit.cell !== undefined ? 2.2 : 1.6;
-        view.pan = [-hit.x * view.zoom, -hit.y * view.zoom];
-        playing = true;
-      },
-    ]);
-  }
-  if (hit.id === 'globe' || hit.id === 'coast')
-    rows.push([
-      'Look closer',
-      () => {
-        view.zoom = 2;
-        view.pan = [-hit.x * 2, -hit.y * 2];
-      },
-    ]);
-  rows.push(['Compare a change', () => context(x, y, hit)]);
-  playing = false;
-  latest = false;
-  menu(x, y, hit.title, hit.text, rows);
-}
-function predict(site, yes) {
-  prediction = { branch, site, yes, at, year: state.year, until: state.year + 450 };
-  save('prediction', prediction);
-  playing = true;
-  say('Listening for the next 450 years at S' + site);
-}
-async function dispatch(kind, from, to) {
-  if (!latest && at !== meta.tick) {
-    say('Join the live edge to send a physical request.');
-    return;
-  }
-  if (local) {
-    const cmd = { kind, params: { from, to }, id: crypto.randomUUID().slice(0, 12), at };
-    const run = localRun(branch);
-    apply(run.s, cmd);
-    localCommit(branch, run.s, [...meta.log, cmd], meta.parent);
-    say(run.s.receipts[cmd.id].status + ' · ' + run.s.receipts[cmd.id].detail);
-  } else {
-    const res = await request('intervene', { kind, branch, params: { from, to } });
-    say('Request queued · ' + res.id);
-    const check = async () => {
-      try {
-        const rec = await request('receipts/' + res.id);
-        if (rec.status === 'queued') setTimeout(check, 1200);
-        else say(rec.status + ' · ' + rec.detail);
-      } catch {
-        say('No acknowledgement. Check the live record.');
-      }
-    };
-    setTimeout(check, 1500);
-  }
-  playing = true;
-  latest = true;
-  await sync();
-}
-function sendMenu(x, y, from) {
-  const n = alive(state, from);
-  if (!n) return;
-  const r = routes(state, from);
-  menu(
-    x,
-    y,
-    'Carrier from S' + from,
-    fmt(n.energy) +
-      ' work available · ' +
-      cost +
-      ' needed. Each payload spends one unit of ore and living cover.',
-    r.map((v) => [
-      'S' + v.i + ' · ' + (alive(state, v.i) ? 'resupply' : 'seed') + ' · ' + fmt(v.d / 0.005) + ' yr',
-      () => dispatch('relay', from, v.i),
-    ]),
-  );
-}
-function context(x, y, hit) {
-  if (view.lens) {
-    say('Return to model view to compare conditions.');
-    return;
-  }
-  const w = state.world;
-  const list = [];
-  const item = (label, k) => list.push([label, () => fork(k)]);
-  if (state.ended) {
-    list.push(
-      ['Revisit the beginning', () => seek(0)],
-      ['New independent universe', () => fork(null, true)],
-    );
-  } else if (!w) {
-    if (state.host === null) item('Without stellar enrichment', 'dust');
-    list.push(['Fork the current moment', () => fork(null)]);
-  } else if (state.nodes.length) {
-    const n = hit?.id.startsWith('n') ? +hit.id.slice(1) : state.host;
-    if (!meta.ended && (latest || at === meta.tick) && !view.lens && alive(state, n)) {
-      list.push(['Send a carrier from S' + n, () => sendMenu(x, y, n)]);
-      if (n !== state.host)
-        list.push(['Send calibration home', () => dispatch('message', n, state.host)]);
-    } else if (at < meta.tick) list.push(['Start a live fork here', () => fork(null)]);
-    item(state.flags.quiet ? 'Restore beacons' : 'Let the network fall silent', 'silence');
-    item(state.flags.hold ? 'Resume autonomous travel' : 'Reserve the launch energy', 'reserve');
-  } else if (w.towns.length) {
-    if (!state.flags.noTeachers) item('Remove the gauge keepers', 'teachers');
-    if (!state.flags.archiveLost) item('Lose the external records', 'archive');
-    item(state.flags.isolated ? 'Restore exchange' : 'Cut trade and teaching', 'isolate');
-    item('Change the energy mix', 'preserve');
-    item('Compare an impact winter', 'impact');
-  } else if (first(state, 'life')) {
-    item(state.flags.closed ? 'Reopen the inlet' : 'Close the inlet', 'inlet');
-    if (w.animals.length)
-      item(state.flags.isolated ? 'Resume teaching' : 'Interrupt teaching', 'isolate');
-    item(state.flags.scramble ? 'Restore the tidal cue' : 'Scramble the tidal cue', 'scramble');
-    item(
-      w.animals.length ? 'Compare an impact winter' : 'Remove the founding mat',
-      w.animals.length ? 'impact' : 'sterile',
-    );
-  } else {
-    item('Compare a colder orbit', 'cold');
-    item('Compare a hotter orbit', 'orbit');
-  }
-  menu(
-    x,
-    y,
-    hit?.title || 'Follow another history',
-    'Comparisons start a fork here. Physical requests use the live network.',
-    list,
-  );
+  at = target;
+  accum = 0;
+  if (at === meta.tick && meta.ended) playing = false;
+  if (hold) lastEventId = 0;
+  save('pos.' + branch, at);
+  updateHud();
 }
 
-function live() {
-  if (!meta) return;
-  seek(meta.tick, false);
-  playing = true;
-  latest = true;
-  hud();
+function scaleLabel() {
+  if (!state) return '';
+  if (observerRef?.kind === 'region')
+    return 'Observed from ' + (state.regions[observerRef.id]?.name || 'region');
+  if (observerRef?.kind === 'animal') {
+    const w = state.worlds?.[observerRef.worldId];
+    const a = w?.animals?.find((x) => x.id === observerRef.id);
+    const age = a?.forecast?.evidenceAgeSec;
+    return age != null ? 'Last detected ' + age + ' s ago' : 'Animal perspective';
+  }
+  if (observerRef?.kind === 'machine') return 'Machine sensors';
+  if (observerRef?.kind === 'finite') return 'Received light only';
+  return null;
 }
-function hud() {
-  if (!state) return;
-  const s = state,
-    w = s.world,
-    last = s.events.at(-1),
-    n = summarize(s);
-  let title = last.title,
-    stat = 'Radiation ' + s.cosmos.Tcmb.toPrecision(3) + ' K';
-  if (first(s, 'ignite')) stat = s.bursts + ' stellar deaths · ' + n.rocky + ' rocky worlds';
-  if (s.host !== null)
-    stat =
-      'S' +
-      s.host +
-      ' · ' +
-      s.clouds[s.host].sun.mass.toFixed(2) +
-      ' solar masses · ' +
-      Math.round((s.clouds[s.host].rocks / 0.15) * 100) +
-      '% accreted';
-  if (w)
-    stat =
-      Math.round(w.temp) +
-      ' K · ' +
-      Math.round(w.water * 100) +
-      ' water units · ' +
-      Math.round(w.ice * 100) +
-      '% ice';
-  if (first(s, 'life'))
-    stat =
-      n.mat +
-      ' colonies · ' +
-      n.families +
-      ' families · ' +
-      (w.oxygen * 100).toFixed(1) +
-      ' oxygen units';
-  if (w?.animals.length)
-    stat = n.animals + ' grazers · ' + w.memory + ' remember routes · ' + w.insight + ' lessons';
-  if (w?.towns.length)
-    stat =
-      n.population +
-      ' households · ' +
-      n.records +
-      ' tide records · ' +
-      fmt(w.power || 0) +
-      ' work stored';
-  if (w?.device)
-    stat = w.device.n + ' forecasts · ' + w.device.repairs + ' repairs · ' + fmt(w.power) + ' work';
-  if (s.nodes.length)
-    stat = n.gardens + ' gardens · ' + n.flights + ' in transit · ' + n.returns + ' replies';
-  if (first(s, 'renew') && ['return', 'weave', 'restore', 'renew'].includes(last.kind)) {
-    title = 'A chain of care outlives its makers';
-    stat =
-      n.gardens +
-      ' gardens · ' +
-      s.nodes.filter((a) => a.renewed).length +
-      ' repaired by a relayed copy · ' +
-      n.returns +
-      ' replies';
+
+function updateHud() {
+  if (!state || !meta) return;
+  $('age').textContent = state.year === 0 ? 't = 0' : formatAge(state.year);
+  const badge = $('obs-badge');
+  const lbl = scaleLabel();
+  if (lbl) {
+    badge.textContent = lbl;
+    badge.hidden = false;
+  } else {
+    badge.hidden = true;
   }
-  if (view.lens) {
-    const r = filterRecord(s);
-    title = r.opaque
-      ? 'No light has escaped'
-      : s.nodes.length
-        ? 'What light has reached us?'
-        : r.fossils.length
-          ? 'A coastline remembered'
-          : 'Light from an earlier sky';
-    stat = r.opaque
-      ? 'No sources visible'
-      : s.nodes.length
-        ? r.signals.length + ' signals received recently · click a star to predict a reply'
-        : r.fossils.length + ' mineral traces · ' + s.bursts + ' stellar deaths';
-  }
-  if (other && !view.lens) {
-    const b = summarize(other);
-    const key = s.nodes.length
-      ? 'gardens'
-      : w?.towns.length
-        ? 'population'
-        : w?.animals.length
-          ? 'animals'
-          : first(s, 'life')
-            ? 'mat'
-            : 'rocky';
-    stat +=
-      ' · ' +
-      short(otherMeta.name) +
-      ' ' +
-      b[key] +
-      ' ' +
-      ({ mat: 'colonies', rocky: 'rocky worlds', population: 'households', animals: 'grazers' }[key] ||
-        key) +
-      (Math.abs(other.year - state.year) > 1 ? ' at ' + years(other.year) : '');
-  }
-  $('date').textContent = date(s);
-  if (view.lens && s.cosmos.Tcmb > 3000) stat = 'No signals received';
-  $('headline').textContent = title;
-  $('readout').textContent = stat;
-  $('clock').textContent =
-    meta.ended && at === meta.tick
-      ? 'History archived'
-      : at < meta.tick
-        ? 'Recorded history'
-        : 'Following the frontier';
-  $('branch').textContent = branch === 'main' ? 'Histories' : short(branch);
-  $('edge').textContent = !online ? 'Retrying' : meta.ended ? 'Latest' : local ? 'Local' : 'Live';
-  $('play').innerHTML =
-    '<svg viewBox="0 0 24 24"><path d="' +
-    (playing ? 'M6 5h3v14H6zM15 5h3v14h-3z' : 'M7 4l12 8-12 8z') +
-    '"/></svg>';
-  $('play').setAttribute('aria-label', playing ? 'Pause observation' : 'Resume observation');
-  $('eye').setAttribute('aria-pressed', String(view.lens));
-  rail();
+  $('play').innerHTML = playing
+    ? '<svg viewBox="0 0 12 12"><rect x="2" y="1" width="3" height="10"/><rect x="7" y="1" width="3" height="10"/></svg>'
+    : '<svg viewBox="0 0 12 12"><polygon points="2,1 11,6 2,11"/></svg>';
+  $('play').setAttribute('aria-label', playing ? 'Hold observation' : 'Resume observation');
+  const edge = $('edge');
+  edge.textContent = !online ? 'Reconnecting' : meta.ended ? 'End' : liveFollow ? 'Live' : 'Follow';
+  edge.classList.toggle('live', liveFollow || !online);
+
+  describe();
+  drawStrand();
 }
-const railCanvas = $('track');
-function mapTick(k) {
-  // Give early history enough room even after a long unattended run.
-  return Math.log1p(k / 140) / Math.log1p(Math.max(1, meta.tick) / 140);
-}
-function fromX(f) {
-  return 140 * Math.expm1(clamp(f) * Math.log1p(Math.max(1, meta.tick) / 140));
-}
-function rail() {
-  const cw = railCanvas.clientWidth,
-    h = 66;
-  railCanvas.width = cw * 2;
-  railCanvas.height = h * 2;
-  const ctx = railCanvas.getContext('2d');
-  ctx.scale(2, 2);
-  const pos = (x) => 8 + (cw - 16) * mapTick(x);
-  const stroke = (x, y, u, v, c, thick = 1) => {
-    ctx.strokeStyle = c;
-    ctx.lineWidth = thick;
-    ctx.beginPath();
-    ctx.moveTo(x, y);
-    ctx.lineTo(u, v);
-    ctx.stroke();
-  };
-  for (let i = 0; i < 90; i++) {
-    const x = 8 + (i * (cw - 16)) / 89;
-    stroke(x, 29, x, 35, '#ebeff74a');
-  }
-  stroke(8, 32, cw - 8, 32, '#b7cbd889');
-  stroke(8, 32, pos(at), 32, '#ffcd78', 2);
-  function marks(m, y, c) {
-    if (!m) return;
-    let prev = -10;
-    for (const e of m.events) {
-      if (e.tick > meta.tick || view.lens) continue;
-      const x = pos(e.tick);
-      if (x - prev < 6) continue;
-      prev = x;
-      const big = [
-        'life',
-        'village',
-        'orbit',
-        'ignite',
-        'air',
-        'planet',
-        'sense',
-        'machine',
-        'mutual',
-        'care',
-        'renew',
-      ].includes(e.kind);
-      ctx.save();
-      ctx.translate(x, y);
-      ctx.rotate(Math.PI / 4);
-      ctx.fillStyle = e.tick <= at ? c : '#85929e';
-      ctx.fillRect(big ? -3 : -1.6, big ? -3 : -1.6, big ? 6 : 3.2, big ? 6 : 3.2);
-      ctx.restore();
-    }
-  }
+
+let inspected = null;
+function describe() {
+  const w = state.worlds[cameraMode?.worldId] || primaryWorld(state);
+  const mode = cameraMode?.mode || autoScale(state).mode;
+  const f = w?.animals.find((a) => a.focal);
+  const home = state.regions[7];
+  const paired = otherState?.worlds[w?.sysId];
+  const label = $('comparison');
+  label.hidden = !otherMeta;
   if (otherMeta) {
-    stroke(8, 47, pos(Math.min(otherMeta.tick, meta.tick)), 47, '#83d8d3');
-    marks(otherMeta, 47, '#81dfc6');
+    const describeWorld = (world) =>
+      world?.crossing && !world.towns.length
+        ? 'travel cost ' + world.crossing.cost
+        : world?.animals.find((a) => a.focal)?.forecast?.chosen ||
+          (!world
+            ? 'no surface'
+            : world.stations[0]?.launched
+              ? world.minds[1].loadout
+              : world.towns.length
+                ? world.population + ' residents'
+                : world.mat.length + ' cells');
+    const describeSignal = (s) =>
+      !s.transmissions.some((p) => p.kind === 'survey')
+        ? 'charging'
+        : s.transmissions.some((p) => p.isReply && p.delivered)
+          ? 'reply received'
+          : s.transmissions.find((p) => p.kind === 'survey')?.distGly + ' Gly';
+    const compareSignal = mode === 'cosmic' && state.transmissions.some((p) => p.kind === 'survey');
+    if (mode === 'galaxy')
+      label.textContent =
+        (state.regions[7].population?.active || 0) +
+        ' inhabited / ' +
+        (otherState.regions[7].population?.active || 0) +
+        ' inhabited  ⇄';
+    else if (state.parcel && !w)
+      label.textContent =
+        'Gas to ' +
+        (state.parcel.target ?? state.parcel.destination ?? '…') +
+        ' / ' +
+        (otherState.parcel?.target ?? otherState.parcel?.destination ?? '…') +
+        '  ⇄';
+    else
+      label.textContent =
+        (compareSignal ? describeSignal(state) : describeWorld(w)) +
+        '   /   ' +
+        (compareSignal ? describeSignal(otherState) : describeWorld(paired)) +
+        '   ⇄';
   }
-  marks(meta, 32, '#ffda9d');
-  const x = pos(at);
-  ctx.fillStyle = '#fff6d4';
-  ctx.shadowBlur = 12;
-  ctx.shadowColor = '#ffc478';
-  ctx.beginPath();
-  ctx.arc(x, 32, 5, 0, Math.PI * 2);
-  ctx.fill();
-}
-function trackPoint(e) {
-  const rect = railCanvas.getBoundingClientRect();
-  const fraction = (e.clientX - rect.left - 8) / (rect.width - 16);
-  const alt = otherMeta && e.clientY - rect.top > 41;
-  const m = alt ? otherMeta : meta;
-  const tick = clamp(Math.round(fromX(fraction)), 0, m.tick);
-  const nearest = m.events
-    .filter((a) => !view.lens || a.tick <= at)
-    .reduce((a, b) => (Math.abs(b.tick - tick) < Math.abs(a.tick - tick) ? b : a), m.events[0]);
-  if (view.lens) return { alt, tick, event: null };
-  const selected = Math.abs(mapTick(nearest.tick) - fraction) * (rect.width - 16) < 7 ? nearest : null;
-  return { alt, tick: selected ? nearest.tick : tick, event: selected };
-}
-function tip(x, y, msg) {
-  const f = $('float');
-  f.hidden = !msg;
-  if (msg) {
-    f.textContent = msg;
-    f.style.left = clamp(x + 10, 8, innerWidth - f.offsetWidth - 10) + 'px';
-    f.style.top = clamp(y - 42, 6, innerHeight - 60) + 'px';
-  }
-}
-railCanvas.onpointermove = (e) => {
-  if (!meta) return;
-  const p = trackPoint(e);
-  tip(e.clientX, e.clientY, p.event?.title || 'Observation ' + p.tick);
-};
-railCanvas.onpointerleave = () => tip();
-railCanvas.onclick = async (e) => {
-  if (!meta) return;
-  const p = trackPoint(e);
-  if (p.alt) await enter(otherMeta.name, p.tick, branch);
-  seek(p.tick);
-};
-function pickAt(e) {
-  return pick(e.clientX, e.clientY);
-}
-const stage = $('stage');
-stage.onpointermove = (e) => {
-  if (point && Math.hypot(e.clientX - point.x, e.clientY - point.y) > 8) clearTimeout(press);
-  if (!$('menu').hidden) return;
-  const hit = pickAt(e);
-  tip(e.clientX, e.clientY, hit?.title);
-  stage.style.cursor = hit ? 'pointer' : 'crosshair';
-};
-stage.onpointerleave = () => {
-  clearTimeout(press);
-  tip();
-};
-stage.onpointerdown = (e) => {
-  if (!state) return;
-  point = { x: e.clientX, y: e.clientY };
-  held = false;
-  if (e.pointerType === 'touch')
-    press = setTimeout(() => {
-      held = true;
-      context(point.x, point.y, pickAt(e));
-    }, 490);
-};
-stage.onpointercancel = () => clearTimeout(press);
-stage.oncontextmenu = (e) => {
-  e.preventDefault();
-  if (state) context(e.clientX, e.clientY, pickAt(e));
-};
-stage.onpointerup = (e) => {
-  clearTimeout(press);
-  if (held || e.button !== 0 || !state) return;
-  if (!$('menu').hidden) {
-    close();
-    return;
-  }
-  inspect(pickAt(e), e.clientX, e.clientY);
-};
-$('play').onclick = () => {
-  if (!meta) return;
-  if (at === meta.tick && meta.ended) seek(0);
-  playing = !playing;
-  if (!playing) latest = false;
-  close();
-  hud();
-};
-$('runs').onclick = () => {
-  if (meta) historyMenu();
-};
-$('edge').onclick = live;
-$('inspect').onclick = () => {
-  if (!state) return;
-  if (view.lens) {
-    say('Only received light and preserved traces are marked.');
-    return;
-  }
-  playing = false;
-  hud();
-  witness(
-    !view.lens && $('headline').textContent === 'A chain of care outlives its makers'
-      ? state.events.findLast((e) => e.kind === 'renew')
-      : state.events.at(-1),
-    innerWidth * 0.04,
-    innerHeight * 0.45,
+  const ev = state.events.findLast(
+    (e) =>
+      !e.silent &&
+      (e.worldId == null || e.worldId === w?.sysId) &&
+      (e.scale === mode ||
+        (e.scale === 'interstellar' && mode === 'cluster') ||
+        e.kind === 'change' ||
+        (mode === 'orbital' && e.kind === 'orbit')),
   );
-};
-$('eye').onclick = () => {
-  view.lens = !view.lens;
-  release();
-  hud();
-  say(
-    view.lens
-      ? 'Received evidence · silent sources are unresolved'
-      : 'Model view · all simulated sources',
-  );
-};
-$('guide').onclick = () => {
-  close();
-  $('help').showModal();
-};
-$('csv').onclick = () => {
-  if (!meta) return;
-  const data = [
-    'tick,year,event,subject,parent',
-    ...meta.events.map((e) => [e.tick, e.year, e.kind, e.subject, e.parent].join(',')),
-  ].join('\n');
-  const a = document.createElement('a');
-  a.href = URL.createObjectURL(new Blob([data], { type: 'text/csv' }));
-  a.download = 'aeviternity-' + branch + '.csv';
-  a.click();
-  setTimeout(() => URL.revokeObjectURL(a.href), 3000);
-};
-$('in').onclick = () => (view.zoom = Math.min(5, view.zoom * 1.35));
-$('out').onclick = () => (view.zoom = Math.max(0.5, view.zoom / 1.35));
-$('center').onclick = release;
-window.addEventListener('resize', () => {
-  if (meta) hud();
-});
-document.onkeydown = (e) => {
-  if ($('help').open) return;
-  if (e.key === 'Escape') release();
-  if (e.code === 'Space') {
-    e.preventDefault();
-    $('play').click();
+  inspected = ev;
+  if ((mode === 'cluster' || mode === 'cosmic') && state.parcel && !state.parcel.resolved && !observerRef)
+    return showCaption('Two clouds pull on the same gas', 'Right-click to compare the trajectories.', true);
+  if (mode === 'globe') {
+    const sys = state.systems.find((q) => q.id === (cameraMode?.sysId ?? w?.sysId));
+    const pl = sys?.planets[cameraMode?.planetId ?? 1];
+    if (pl)
+      return showCaption(
+        pl.name + ' · ' + Math.round(pl.temp) + ' K',
+        sys.retired
+          ? 'Stellar fuel exhausted.'
+          : pl.surfaceType +
+              ' · ' +
+              (pl.worldId == null ? 'No surface sample' : 'Click the ring to descend.'),
+        true,
+      );
   }
-  if (!meta) return;
-  if (e.shiftKey && !view.lens && ['ArrowLeft', 'ArrowRight'].includes(e.key)) {
-    const moment =
-      e.key === 'ArrowLeft'
-        ? meta.events.findLast((a) => a.tick < at)
-        : meta.events.find((a) => a.tick > at);
-    if (moment) seek(moment.tick);
-    else say('No further event has been recorded in this direction.');
-    return;
-  }
-  if (e.key === 'ArrowLeft') seek(at - 1);
-  if (e.key === 'ArrowRight') seek(at + 1);
-};
-function loop(ms) {
-  const dt = last ? Math.min(0.18, (ms - last) / 1000) : 0;
-  last = ms;
-  if (state) {
-    const step = state.nodes.length
-      ? 0.28
-      : state.world?.animals.length
-        ? 0.84
-        : state.world?.mat.length
-          ? 0.54
-          : 0.46;
-    if (playing && $('menu').hidden && !$('help').open) {
-      t += dt;
-      elapsed = Math.min(elapsed + dt, step * 1.25);
-      if (elapsed >= step && at < meta.tick) {
-        prior = locus;
-        advance(state, meta);
-        at = state.tick;
-        if (otherMeta) alignPair();
-        checkpoint(state);
-        locus = framing(state);
-        elapsed = 0;
-        save('position.' + branch, at);
-        hud();
-      }
-      if (meta.ended && at === meta.tick) {
-        playing = false;
-        hud();
-      }
+  if (mode === 'galaxy') {
+    const r = state.regions[cameraMode?.regionId ?? 7];
+    const id = cameraMode?.site;
+    const path = ancestry(r, id);
+    if (id != null) {
+      const p = path[0],
+        star = disk(state.seed, r.id)[id];
+      const end = id === 0 && r.homeEnd ? r.homeEnd : star.end;
+      const title =
+        (end <= state.year ? 'Remnant ' : p?.arrival <= state.year ? 'Settlement ' : 'Star group ') + id;
+      return showCaption(
+        title,
+        p
+          ? p.parent == null
+            ? 'First launch site. Click again to visit the original cluster.'
+            : 'Generation ' +
+              p.generation +
+              ' · left ' +
+              p.parent +
+              ' at ' +
+              formatAge(p.launched) +
+              ' · arrived ' +
+              formatAge(p.arrival) +
+              '. Click again to follow the parent.'
+          : 'Stellar mass ' + star.m.toFixed(2) + ' M☉ · main sequence ends at ' + formatAge(end),
+        true,
+      );
     }
-    const target = viewPosition ?? locus;
-    frame += clamp(target - frame, -2.5, 2.5) * (1 - Math.exp(-dt * 4.4));
-    if (Math.abs(frame - target) < 0.00025) frame = target;
-    const found = paint(state, frame, t, view, clamp(elapsed / step));
-    if (pin) {
-      if (found) {
-        view.pan[0] += (-found.x * view.zoom - view.pan[0]) * 0.2;
-        view.pan[1] += (-found.y * view.zoom - view.pan[1]) * 0.2;
+    const pop = r.population;
+    return showCaption(
+      r.name,
+      pop
+        ? pop.active +
+            ' inhabited · ' +
+            pop.inFlight +
+            ' in flight · ' +
+            pop.lost +
+            ' lost. Click an amber star to trace its origin.'
+        : 'No settlements detected.',
+      true,
+    );
+  }
+  if (observerRef?.kind === 'region') {
+    const r = state.regions[observerRef.id];
+    const messages = Object.values(r.observations)
+      .filter((o) => o.sourceId !== r.id)
+      .sort((a, b) => b.emittedYear - a.emittedYear);
+    const o = messages[0];
+    return showCaption(
+      r.forecast?.chosen === 'A' ? 'Building collectors' : 'Listening',
+      o
+        ? messages.length +
+            ' sources · Last signal from ' +
+            o.sourceName +
+            ' shows it ' +
+            formatAge(state.year - o.emittedYear) +
+            ' ago.'
+        : 'No light from another transmitter has arrived.',
+      true,
+    );
+  }
+  if (mode === 'surface' && f && (!observerRef || observerRef.id === f.id)) {
+    const fc = f.forecast;
+    $('age').textContent += '  + ' + w.localSec + ' s';
+    if (!fc) return showCaption('A clearing', 'Click the pale grazer to see what it remembers.', true);
+    const evidence =
+      fc.evidenceAgeSec == null ? 'No threat in memory.' : 'Last sighting ' + fc.evidenceAgeSec + ' s ago.';
+    if (f.journey)
+      return showCaption(
+        f.journey.cost === 3 ? 'Under cover' : 'Across the clearing',
+        'Travel cost ' + f.journey.cost + ' · Food left ' + f.food.toFixed(1),
+        true,
+      );
+    return showCaption(
+      observerRef ? evidence : 'The grazer hesitates',
+      observerRef
+        ? 'Expected cost · open ' + fc.expectedDirect.toFixed(1) + ' / cover 3.0'
+        : w.localSec < 18
+          ? 'Click the grazer to look through its eyes.'
+          : 'Right-click the rock to change what the grazer can see.',
+      true,
+    );
+  }
+  if (mode === 'surface' && w?.machines.length) {
+    const d = w.machines[0],
+      reading = d.memory.at(-1);
+    if (observerRef)
+      return showCaption(
+        d.forecast?.chosen === 'service' ? 'Repair' : 'Take a reading',
+        reading
+          ? 'Sensor ' +
+              reading.sensor +
+              ' · residual ' +
+              reading.error.toFixed(3) +
+              ' · estimated reliability ' +
+              Math.round(reading.trust * 100) +
+              '%'
+          : 'Wear estimate ' + (100 * d.wear).toFixed(1) + '% per observation',
+        true,
+      );
+  }
+  if (mode === 'surface' && w?.travelers[0]?.period === 1)
+    return showCaption(
+      'One visitor, two workshops',
+      'East has a pump design. West makes valves. East runs out of metal first. Right-click to choose a route.',
+      true,
+    );
+  if (mode === 'orbital' && !w?.stations[0]?.launched)
+    return showCaption(
+      'Room for twelve units',
+      'The copy can take its full archive or the tools to make spare parts. Right-click the station.',
+      true,
+    );
+  if (mode === 'cosmic' && home.charge >= 0.65 && home.charge < 0.9 && home.forecast?.kind === 'cosmic_reply')
+    return showCaption(
+      'One transmission',
+      'Right-click to aim the array. The farther signal may arrive too late for a reply.',
+      true,
+    );
+  if (mode === 'cosmic' && home.activity && (!ev || state.tick - ev.tick > 8 || state.ended)) {
+    const active = state.regions.filter((r) => r.population?.active);
+    const count = active.reduce((tot, r) => tot + r.population.active, 0);
+    const lost = active.reduce((tot, r) => tot + r.population.lost, 0);
+    return showCaption(
+      count.toLocaleString() + ' inhabited star groups',
+      lost +
+        ' sites have gone dark. Click a region to see the signals it has received. Click it again to visit.',
+      true,
+    );
+  }
+  if (mode === 'surface' && w && !w.animals.length && !w.towns.length && w.mat.length) {
+    const roots = new Set(w.mat.map((c) => c.root));
+    return showCaption(
+      w.planetName + ' · ' + w.mat.length + ' cells',
+      roots.size +
+        ' founding lines survive. ' +
+        (w.sink > 0
+          ? 'Minerals absorb oxygen.'
+          : w.oxygen > 0.16
+            ? 'Oxygen is accumulating in the air.'
+            : 'Oxygen production competes with volcanic gases.'),
+      true,
+    );
+  }
+  if (ev && lastEventId !== ev.id) {
+    lastEventId = ev.id;
+    showCaption(ev.title, ev.detail);
+    if (['false_alarm', 'self_model', 'copy', 'plurality'].includes(ev.kind))
+      audio.chimeAgent(0, 0.75, 0.022);
+  } else if (!ev) showCaption('', '');
+}
+// Hairline bottom ivory time strand (with hollow gaps for unobserved intervals & sibling fork split!).
+const strand = $('strand');
+function mapTick(k) {
+  const max = Math.max(1, meta?.tick || 1);
+  return Math.log1p(k / 36) / Math.log1p(max / 36);
+}
+function tickFromFrac(f) {
+  const max = Math.max(1, meta?.tick || 1);
+  return Math.round(36 * Math.expm1(clamp(f) * Math.log1p(max / 36)));
+}
+function drawStrand() {
+  if (!meta) return;
+  const cw = strand.clientWidth || 300;
+  const ch = 30;
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  strand.width = Math.round(cw * dpr);
+  strand.height = Math.round(ch * dpr);
+  const c = strand.getContext('2d');
+  c.scale(dpr, dpr);
+  const pad = 6;
+  const y0 = otherMeta ? 12 : 16;
+  const px = (k) => pad + (cw - pad * 2) * mapTick(k);
+
+  // Baseline hairline
+  c.strokeStyle = '#f3eedd42';
+  c.lineWidth = 1;
+  c.beginPath();
+  c.moveTo(pad, y0);
+  c.lineTo(cw - pad, y0);
+  c.stroke();
+
+  // Elapsed chalk portion
+  c.strokeStyle = '#f3eeddcc';
+  c.beginPath();
+  c.moveTo(pad, y0);
+  c.lineTo(px(at), y0);
+  c.stroke();
+
+  // Event nicks & crisp tiny diamonds
+  let lastX = -10;
+  for (const ev of meta.events || []) {
+    if (ev.tick > meta.tick) continue;
+    const x = px(ev.tick);
+    if (x - lastX < 5) continue;
+    lastX = x;
+    const major = [
+      'clear',
+      'ignite',
+      'planet',
+      'life',
+      'sense',
+      'false_alarm',
+      'village',
+      'machine',
+      'orbit',
+      'copy',
+      'plurality',
+      'transmission',
+      'reply',
+      'hub_lost',
+    ].includes(ev.kind);
+    if (major) {
+      c.save();
+      c.translate(x, y0);
+      c.rotate(Math.PI / 4);
+      c.fillStyle = ev.tick <= at ? '#f3eedd' : '#f3eedd66';
+      c.fillRect(-2, -2, 4, 4);
+      c.restore();
+    } else {
+      c.strokeStyle = ev.tick <= at ? '#f3eedd99' : '#f3eedd40';
+      c.beginPath();
+      c.moveTo(x, y0 - 2.5);
+      c.lineTo(x, y0 + 2.5);
+      c.stroke();
+    }
+  }
+
+  if (otherMeta) {
+    const splitX = px(meta.parent?.tick || 0);
+    const y1 = 22;
+    c.strokeStyle = '#7bb9cd99';
+    c.beginPath();
+    c.moveTo(splitX, y0);
+    c.lineTo(splitX + 8, y1);
+    c.lineTo(px(Math.min(otherMeta.tick, meta.tick)), y1);
+    c.stroke();
+  }
+
+  const curX = px(at);
+  c.fillStyle = '#f3eedd';
+  c.beginPath();
+  c.arc(curX, y0, 3.2, 0, Math.PI * 2);
+  c.fill();
+}
+
+function strandHit(e) {
+  const rect = strand.getBoundingClientRect();
+  const frac = (e.clientX - rect.left - 6) / Math.max(1, rect.width - 12);
+  const alt = Boolean(otherMeta && e.clientY - rect.top > 18);
+  const targetMeta = alt ? otherMeta : meta;
+  const tick = clamp(tickFromFrac(frac), 0, targetMeta.tick);
+  const nearest = (targetMeta.events || []).reduce(
+    (best, ev) => (!best || Math.abs(ev.tick - tick) < Math.abs(best.tick - tick) ? ev : best),
+    null,
+  );
+  const snapped = nearest && Math.abs(mapTick(nearest.tick) - frac) * rect.width < 8 ? nearest : null;
+  return { alt, tick: snapped ? snapped.tick : tick, event: snapped };
+}
+
+// "ONE GESTURE, THREE MEANINGS": Click / Right-click / Empty space
+
+function handleLeftClick(x, y) {
+  if (preview || !$('menu').hidden) {
+    hideMenu();
+    return;
+  }
+  const hit = pick(x, y);
+  if (!hit) {
+    if (observerRef) {
+      observerRef = null;
+      updateHud();
+      return;
+    }
+    const curMode = cameraMode?.mode || autoScale(state).mode;
+    const withdraw = {
+      orbital: 'globe',
+      surface: 'globe',
+      globe: 'system',
+      system: 'cluster',
+      cluster: 'cosmic',
+      galaxy: 'cosmic',
+    }[curMode];
+    if (withdraw) {
+      cameraMode = {
+        mode: withdraw,
+        sysId: cameraMode?.sysId ?? cameraMode?.worldId ?? primaryWorld(state)?.sysId,
+        worldId: cameraMode?.worldId ?? primaryWorld(state)?.sysId,
+      };
+      updateHud();
+    }
+    return;
+  }
+  const curMode = cameraMode?.mode || autoScale(state).mode;
+  if (hit.kind === 'site') {
+    const r = state.regions[hit.regionId];
+    const site = r.settlers?.find((p) => p.i === hit.site);
+    const again = cameraMode?.site === hit.site;
+    if (again && hit.site === 0 && hit.regionId === 7) {
+      const source = r.sourceWorld;
+      const birth = state.events.find((e) => e.kind === 'copy' && e.worldId === source);
+      if (birth && state.year >= r.homeEnd) seek(birth.tick);
+      cameraMode = { mode: 'cluster' };
+    } else
+      cameraMode = {
+        mode: 'galaxy',
+        site: again && site?.parent != null ? site.parent : hit.site,
+        regionId: hit.regionId,
+      };
+    playing = false;
+  } else if (hit.kind === 'region') {
+    if (observerRef?.kind === 'region' && observerRef.id !== hit.regionId) {
+      notice(hit.detail);
+      return;
+    }
+    if (observerRef?.kind === 'region' && observerRef.id === hit.regionId) {
+      observerRef = null;
+      cameraMode = { mode: 'galaxy', regionId: hit.regionId };
+    } else if (state.regions[hit.regionId]?.activity > 0.05) {
+      observerRef = { kind: 'region', id: hit.regionId };
+      showCaption(
+        'Observed from ' + state.regions[hit.regionId].name,
+        'Light-cone reconstruction · unknown regions hidden',
+        false,
+      );
+    } else if (state.year > 1e9 && hit.regionId !== 7) {
+      cameraMode = { mode: 'galaxy', regionId: hit.regionId };
+    } else if (hit.regionId === 7 && (state.clouds.some((c) => c.sun || c.star) || state.bursts > 0)) {
+      cameraMode = { mode: 'cluster' };
+    } else {
+      notice(hit.title + ' · ' + hit.detail);
+    }
+  } else if (hit.kind === 'cloud' || hit.kind === 'system') {
+    if (hit.sysId !== null && hit.sysId !== undefined) {
+      cameraMode = { mode: 'system', sysId: hit.sysId };
+    } else {
+      notice(hit.title + ' · ' + hit.detail);
+    }
+  } else if (hit.kind === 'planet' || hit.kind === 'world') {
+    if (curMode === 'system') {
+      cameraMode = { mode: 'globe', worldId: hit.worldId, sysId: hit.sysId, planetId: hit.planetId };
+    } else if (hit.worldId != null) {
+      cameraMode = { mode: 'surface', worldId: hit.worldId };
+    } else {
+      notice(hit.title + ' · ' + hit.detail);
+    }
+  } else if (hit.kind === 'animal') {
+    observerRef = { kind: 'animal', worldId: hit.worldId, id: hit.animalId };
+    audio.chimePreview();
+  } else if (hit.kind === 'machine') {
+    observerRef = { kind: 'machine', worldId: hit.worldId, id: hit.machineId };
+    showCaption('Sensor readings', hit.detail, true);
+  } else if (hit.kind === 'station' || hit.kind === 'mind') {
+    if (curMode !== 'orbital') cameraMode = { mode: 'orbital', worldId: hit.worldId };
+    else notice(hit.title + ' · ' + hit.detail);
+  } else if (hit.kind === 'memory') {
+    notice(hit.title + ' · ' + hit.detail);
+  } else if (hit.kind === 'parcel' || hit.kind === 'scattered') {
+    handleRightClick(x, y);
+  } else {
+    notice(hit.title + ' · ' + hit.detail);
+  }
+  updateHud();
+}
+
+async function handleRightClick(x, y) {
+  if (!state) return;
+  playing = false;
+  liveFollow = false;
+  if (preview) {
+    hideMenu();
+    lastEventId = 0;
+    updateHud();
+    return;
+  }
+  const hit = pick(x, y);
+  hideMenu();
+  const position = at,
+    name = branch;
+  const target = hit ? { kind: hit.kind, sysId: hit.sysId, worldId: hit.worldId } : null;
+  try {
+    const choice = local
+      ? generateChoices(state, target)
+      : (await api('preview', { branch, tick: position, target })).choice;
+    if (position !== at || name !== branch || playing) return;
+    if (!choice?.paths.length) {
+      notice('That path is settled. Step back on the timeline.');
+      updateHud();
+      return;
+    }
+    preview = choice;
+    audio.chimePreview();
+    updateHud();
+    const el = $('paths');
+    const dx = x < innerWidth * 0.5 ? 1 : -1;
+    const end = clamp(x + dx * Math.min(innerWidth * 0.24, 185), 102, innerWidth - 102);
+    const group = clamp(y, 130, innerHeight - 140);
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('width', innerWidth);
+    svg.setAttribute('height', innerHeight);
+    el.append(svg);
+    for (const [i, p] of choice.paths.entries()) {
+      const yy = group + (i ? 62 : -62);
+      const line = document.createElementNS(svg.namespaceURI, 'path');
+      line.setAttribute('d', 'M' + x + ' ' + y + ' Q ' + x + ' ' + yy + ' ' + end + ' ' + yy);
+      line.setAttribute('stroke', '#fff5de');
+      line.setAttribute('stroke-width', 2);
+      line.setAttribute('fill', 'none');
+      if (i) line.setAttribute('stroke-dasharray', '5 4');
+      svg.append(line);
+      const btn = document.createElement('button');
+      btn.textContent = (i ? '◇  ' : '◆  ') + p.label;
+      btn.style.left = end + 'px';
+      btn.style.top = yy + 'px';
+      btn.onclick = async () => {
+        if (at !== position || branch !== name) return hideMenu();
+        hideMenu();
+        try {
+          if (p.action) await forkWithAction(p.action, p.label);
+          else playing = true;
+        } catch (e) {
+          notice(e.message);
+        }
+        updateHud();
+      };
+      el.append(btn);
+    }
+    showCaption(
+      choice.title || choice.label,
+      choice.paramLabel || 'Choose either path. Click elsewhere to cancel.',
+      true,
+    );
+  } catch (e) {
+    notice(e.message);
+  }
+}
+
+// Wire DOM events
+function wire() {
+  init($('stage'));
+  const stageEl = $('stage');
+  stageEl.addEventListener('pointerdown', (e) => {
+    audio.unlock();
+    pressOrigin = { x: e.clientX, y: e.clientY };
+    heldTouch = false;
+    if (e.pointerType === 'touch') {
+      pressTimer = setTimeout(() => {
+        heldTouch = true;
+        handleRightClick(e.clientX, e.clientY);
+      }, 450);
+    }
+  });
+  stageEl.addEventListener('pointermove', (e) => {
+    if (pressOrigin && Math.hypot(e.clientX - pressOrigin.x, e.clientY - pressOrigin.y) > 8) {
+      clearTimeout(pressTimer);
+    }
+    if (!$('menu').hidden) {
+      $('float').hidden = true;
+      return;
+    }
+    const h = pick(e.clientX, e.clientY);
+    const fl = $('float');
+    if (h) {
+      fl.textContent = h.title;
+      fl.style.left = clamp(e.clientX + 12, 8, innerWidth - 180) + 'px';
+      fl.style.top = clamp(e.clientY - 26, 8, innerHeight - 40) + 'px';
+      fl.hidden = false;
+      stageEl.style.cursor = 'pointer';
+    } else {
+      fl.hidden = true;
+      stageEl.style.cursor = 'crosshair';
+    }
+  });
+  stageEl.addEventListener('pointerup', (e) => {
+    clearTimeout(pressTimer);
+    if (heldTouch || e.button !== 0 || !state) return;
+    handleLeftClick(e.clientX, e.clientY);
+  });
+  stageEl.addEventListener('pointerleave', () => {
+    clearTimeout(pressTimer);
+    $('float').hidden = true;
+  });
+  stageEl.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    handleRightClick(e.clientX, e.clientY);
+  });
+
+  // Strand interaction
+  strand.addEventListener('pointermove', (e) => {
+    if (!meta) return;
+    const h = strandHit(e);
+    const fl = $('float');
+    fl.textContent = h.event?.title || (h.alt ? 'Sibling · ' : '') + 'Obs ' + h.tick;
+    fl.style.left = clamp(e.clientX + 10, 8, innerWidth - 180) + 'px';
+    fl.style.top = clamp(e.clientY - 28, 8, innerHeight - 42) + 'px';
+    fl.hidden = false;
+  });
+  strand.addEventListener('pointerleave', () => ($('float').hidden = true));
+  strand.addEventListener('click', async (e) => {
+    if (!meta) return;
+    const h = strandHit(e);
+    if (h.alt && otherMeta) {
+      await enterBranch(otherMeta.name, h.tick, branch);
+      playing = false;
+      updateHud();
+    } else {
+      seek(h.tick, true);
+    }
+  });
+
+  $('comparison').onclick = async () => {
+    if (otherMeta && otherState) {
+      await enterBranch(otherMeta.name, otherState.tick, branch);
+      playing = false;
+      updateHud();
+    }
+  };
+  $('brand').onclick = () => {
+    observerRef = null;
+    cameraMode = cameraMode ? null : { mode: 'cosmic' };
+    updateHud();
+  };
+  $('obs-badge').onclick = () => {
+    observerRef = null;
+    updateHud();
+  };
+  $('play').onclick = () => {
+    if (!meta) return;
+    hideMenu();
+    if (at >= meta.tick && meta.ended) seek(0, true);
+    playing = !playing;
+    if (!playing) liveFollow = false;
+    updateHud();
+  };
+  $('edge').onclick = () => {
+    if (!meta) return;
+    liveFollow = true;
+    seek(meta.tick, false);
+    playing = true;
+    updateHud();
+  };
+  $('caption-btn').onclick = () => {
+    if (!state) return;
+    const ev = inspected;
+    if (!ev) return;
+    playing = false;
+    const prev = state.events.find((e) => e.id === ev.parent);
+    const items = [];
+    if (prev) items.push([prev.title, 'Earlier cause', () => seek(prev.tick)]);
+    const next = meta.events.find((e) => e.parent === ev.id);
+    if (next) items.push([next.title, 'Consequence', () => seek(next.tick)]);
+    items.push(['Return to this observation', formatAge(ev.year), () => seek(ev.tick)]);
+    openMenu(24, innerHeight - 280, ev.title, ev.basis + ' · ' + ev.detail, items);
+    updateHud();
+  };
+  $('audio-btn').onclick = () => {
+    const on = audio.setEnabled(!audio.isEnabled());
+    $('audio-btn').setAttribute('aria-pressed', String(on));
+    $('audio-wave').setAttribute('opacity', on ? '1' : '0.25');
+  };
+  $('help-btn').onclick = () => $('guide').showModal();
+  $('guide-close').onclick = () => $('guide').close();
+  $('act-ref').onclick = async () => {
+    $('guide').close();
+    await startFreshRun(816, {});
+  };
+  $('act-sterile').onclick = async () => {
+    $('guide').close();
+    await startFreshRun(816, { origin: false });
+  };
+  $('act-nometal').onclick = async () => {
+    $('guide').close();
+    await startFreshRun(816, { zYield: 0 });
+  };
+  $('act-central').onclick = async () => {
+    $('guide').close();
+    await startFreshRun(816, { centralized: true });
+  };
+  $('act-new').onclick = async () => {
+    $('guide').close();
+    await startFreshRun(Math.floor(Math.random() * 1e6), {});
+  };
+  $('act-csv').onclick = () => {
+    if (!meta) return;
+    const csv = [
+      'tick,year,event,subject,parent,scale,basis',
+      ...meta.events.map((e) =>
+        [e.tick, e.year, e.kind, e.subject, e.parent ?? '', e.scale, e.basis].join(','),
+      ),
+    ].join('\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    a.download = 'aeviternity-' + branch + '.csv';
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  };
+  $('act-runs').onclick = async () => {
+    $('guide').close();
+    const ids = local ? saved('ids') || ['main'] : await api('runs');
+    openMenu(
+      innerWidth * 0.5 - 140,
+      90,
+      'Saved histories',
+      'Select any branch to inspect or compare.',
+      ids.map((id) => [
+        id === 'main' ? 'Origin' : 'Branch ' + id.slice(0, 5),
+        id === branch ? 'current' : '',
+        () => enterBranch(id),
+      ]),
+    );
+  };
+
+  $('curtain').addEventListener('click', () => {
+    audio.unlock();
+    $('curtain').classList.add('fade');
+  });
+
+  document.addEventListener('keydown', (e) => {
+    if ($('guide').open) return;
+    if (e.key === 'Escape') {
+      hideMenu();
+      observerRef = null;
+      updateHud();
+    } else if (e.code === 'Space') {
+      e.preventDefault();
+      $('play').click();
+    } else if (e.key === 'm' || e.key === 'M') {
+      $('audio-btn').click();
+    } else if (e.shiftKey && e.key === 'ArrowRight' && meta) {
+      const next = meta.events.find((ev) => ev.tick > at);
+      if (next) seek(next.tick, true);
+    } else if (e.shiftKey && e.key === 'ArrowLeft' && meta) {
+      const prev = meta.events.findLast((ev) => ev.tick < at);
+      if (prev) seek(prev.tick, true);
+    } else if (e.key === 'ArrowRight') {
+      seek(at + 1, true);
+    } else if (e.key === 'ArrowLeft') {
+      seek(at - 1, true);
+    }
+  });
+
+  window.addEventListener('resize', drawStrand);
+}
+
+async function sync() {
+  if (busy) return;
+  try {
+    if (!meta) {
+      const seedParam = params.has('seed') ? Number(params.get('seed')) : 816;
+      const opts = {};
+      if (params.get('central') === '1') opts.centralized = true;
+      if (params.get('sterile') === '1') opts.origin = false;
+      if (params.get('nometal') === '1') opts.zYield = 0;
+
+      if (
+        local &&
+        (params.has('tick') ||
+          params.has('central') ||
+          params.has('sterile') ||
+          params.has('nometal') ||
+          params.has('seed'))
+      ) {
+        const s = createState(seedParam, opts);
+        runTicks(s, 450);
+        meta = tape(s, [], 'browser', false, null);
+        branch = 'preview';
+        localRuns[branch] = { m: meta, s };
+        seek(params.has('tick') ? Number(params.get('tick')) : 0, params.has('tick'));
       } else {
-        const id = Number(pin.id.slice(1)),
-          prefix = pin.id[0];
-        const child = (
-          prefix === 'm' ? state.world?.mat : prefix === 'a' ? state.world?.animals : []
-        )?.find((a) => a.parent === id);
-        if (child) {
-          view.focus = prefix + child.id;
-          pin = { id: view.focus };
-          say('Following descendant ' + child.id);
-        } else {
-          release();
-          say('The trace ends here. Its earlier history remains on the strand.');
+        try {
+          await enterBranch(branch, params.has('tick') ? Number(params.get('tick')) : 0);
+        } catch (e) {
+          if (branch === 'main') throw e;
+          await enterBranch('main', 0);
+        }
+      }
+
+      if (params.has('scale')) cameraMode = { mode: params.get('scale') };
+      if (params.get('obs') === 'region') {
+        observerRef = { kind: 'region', id: Number(params.get('region') || 7) };
+      } else if (params.get('obs') === 'animal') {
+        const w = primaryWorld(state);
+        const f = w?.animals?.find((a) => a.focal) || w?.animals?.[0];
+        if (w && f) observerRef = { kind: 'animal', worldId: w.sysId, id: f.id };
+      }
+      if (params.has('tick') || params.has('scale') || params.has('obs')) {
+        $('curtain').classList.add('fade');
+        playing = false;
+      } else {
+        // Auto-open curtain after a dark instant denoting the modeled boundary
+        setTimeout(() => $('curtain').classList.add('fade'), 650);
+      }
+      updateHud();
+      return;
+    }
+
+    if (local) {
+      for (const id of [branch, otherMeta?.name].filter(Boolean)) {
+        const run = getLocalRun(id);
+        if (!run.s.ended) {
+          runTicks(run.s, 12);
+          commitLocal(id, run.s, run.m.log, run.m.parent);
         }
       }
     }
+    if (otherMeta && !otherMeta.ended)
+      otherMeta = { ...(await fetchMeta(otherMeta.name)), name: otherMeta.name };
+    {
+      const current = branch;
+      const m = await fetchMeta(current);
+      if (branch !== current) return;
+      online = true;
+      meta = m;
+      if (liveFollow && m.tick > at && playing && $('menu').hidden && !$('guide').open) {
+        seek(m.tick, false);
+      }
+      updateHud();
+    }
+  } catch {
+    online = false;
+    updateHud();
+  }
+}
+
+function loop(ms) {
+  const dt = lastMs ? Math.min(0.1, (ms - lastMs) / 1000) : 0;
+  lastMs = ms;
+  t += dt;
+  if (state && meta) {
+    const mode = cameraMode?.mode || autoScale(state).mode;
+    const w = primaryWorld(state);
+    const stepDur =
+      mode === 'surface'
+        ? w?.travelers[0]?.period === 1
+          ? 5
+          : w?.animals.some((a) => a.focal)
+            ? 1.45
+            : 0.88
+        : mode === 'orbital'
+          ? 1
+          : mode === 'galaxy'
+            ? state.dt === 0
+              ? 0.09
+              : 0.45
+            : mode === 'cluster' && state.nodes.length
+              ? 0.26
+              : mode === 'cosmic' && state.regions[7].activity
+                ? state.regions[7].forecast?.kind === 'cosmic_reply'
+                  ? 1.05
+                  : 0.24
+                : 0.53;
+    if (playing && $('menu').hidden && !$('guide').open && at < meta.tick) {
+      accum += dt;
+      if (accum >= stepDur) {
+        accum = 0;
+        seek(at + 1, false);
+      }
+    }
+    paint(state, t, cameraMode, observerRef, preview, otherState);
   }
   requestAnimationFrame(loop);
 }
-if (local)
-  setInterval(() => {
-    for (const [id, run] of Object.entries(localRuns)) {
-      if (!run.s.ended) {
-        stepSystem(run.s);
-        localCommit(id, run.s, run.m.log, run.m.parent);
-      }
-    }
-  }, 1200);
-async function poll() {
-  await sync();
-  setTimeout(poll, 1150);
-}
-poll();
+
+wire();
+sync();
+setInterval(sync, local ? 450 : 1100);
 requestAnimationFrame(loop);

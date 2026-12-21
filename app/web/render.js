@@ -1,1184 +1,1607 @@
-const { TAU, rand, clamp, first, terrain, position, Myr } = require('./kernel');
-const { filterRecord } = require('./record');
-const { alive } = require('./clock');
-const PI = Math.PI,
-  sin = Math.sin,
-  cos = Math.cos,
-  R = rand,
-  sat = clamp;
-const art = document.getElementById('stage'),
-  canvas = art.getContext('2d');
-// Pixel atlas. Each drawing primitive lands on an integer, including the 2:1 ground diamonds.
+//   Space #060C18 · Cold gas #7BB9CD · White-hot #FFF1CF · Mineral #BA7046
+//   Ocean #126477 · Shallows #7DD6BC · Moss #91AC58 · Deep canopy #234F40
+//   Forecast (in-world agent) #F4B563 · Chalk (UI & player preview) #F3EEDD
+const { TAU, GRID_W, GRID_H, clamp, lerp, rand, firstEvent } = require('../core');
+const { terrain } = require('../biosphere');
+const { observeFrom } = require('../record');
+const { previewGasCapture, previewGrazingOrbit } = require('../cosmos');
+const { primaryWorld } = require('../sim');
+
+const { disk, ancestry } = require('../galaxy');
+const SPACE = '#060c18';
+const GAS = '#7bb9cd';
+const HOT = '#fff1cf';
+const MINERAL = '#ba7046';
+const OCEAN = '#126477';
+const SHALLOWS = '#7dd6bc';
+const MOSS = '#91ac58';
+const CANOPY = '#234f40';
+const FORECAST = '#f4b563';
+const CHALK = '#f3eedd';
+const GHOST = '#95aab5';
+
 let pen;
+let stage;
+let ctx;
+let lw = 640;
+let lh = 360;
+let hits = [];
+
+// Smooth deterministic value noise (for organic plasma, gas wisps, continents, and terrain!)
+function vNoise(x, y, seed = 1) {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const fx = x - ix;
+  const fy = y - iy;
+  const ux = fx * fx * (3 - 2 * fx);
+  const uy = fy * fy * (3 - 2 * fy);
+  const a = rand(ix, iy, seed, 17);
+  const b = rand(ix + 1, iy, seed, 17);
+  const c = rand(ix, iy + 1, seed, 17);
+  const d = rand(ix + 1, iy + 1, seed, 17);
+  return lerp(lerp(a, b, ux), lerp(c, d, ux), uy);
+}
+
+function fbm(x, y, seed = 1) {
+  return (
+    vNoise(x, y, seed) * 0.55 +
+    vNoise(x * 2.07 + 7.1, y * 2.03 + 3.4, seed + 3) * 0.3 +
+    vNoise(x * 4.13 - 2.9, y * 4.09 + 5.7, seed + 9) * 0.15
+  );
+}
+
 const box = (x, y, w, h, c) => {
   pen.fillStyle = c;
-  pen.fillRect(Math.round(x), Math.round(y), w, h);
+  pen.fillRect(Math.round(x), Math.round(y), Math.round(w), Math.round(h));
 };
-const dot = (x, y, c) => box(x, y, 1, 1, c);
-function oval(x, y, rx, ry, c) {
-  for (let a = -ry; a <= ry; a++) {
-    let w = Math.round(rx * Math.sqrt(1 - (a / (ry + 0.18)) ** 2));
-    box(x - w, y + a, 2 * w + 1, 1, c);
-  }
+const dot = (x, y, c) => {
+  pen.fillStyle = c;
+  pen.fillRect(Math.round(x), Math.round(y), 1, 1);
+};
+
+function mixHex(a, b, t) {
+  const k = clamp(t);
+  const p = parseInt(a.slice(1), 16);
+  const q = parseInt(b.slice(1), 16);
+  const r = Math.round(((p >> 16) & 255) * (1 - k) + ((q >> 16) & 255) * k);
+  const g = Math.round(((p >> 8) & 255) * (1 - k) + ((q >> 8) & 255) * k);
+  const bl = Math.round((p & 255) * (1 - k) + (q & 255) * k);
+  return '#' + ((1 << 24) | (r << 16) | (g << 8) | bl).toString(16).slice(1);
 }
-function diamond(x, y, c, r = 4) {
-  for (let a = 0; a < r; a++) {
-    box(x - 2 * (a + 1), y - r + a, 4 * (a + 1), 1, c);
-    box(x - 2 * (a + 1), y + r - 1 - a, 4 * (a + 1), 1, c);
-  }
-}
-function mix(a, b, f) {
-  const k = clamp(f),
-    p = parseInt(a.slice(1), 16),
-    q = parseInt(b.slice(1), 16);
-  return (
-    '#' +
-    [16, 8, 0]
-      .map((j) =>
-        Math.round(((p >> j) & 255) * (1 - k) + ((q >> j) & 255) * k)
-          .toString(16)
-          .padStart(2, '0'),
-      )
-      .join('')
-  );
-}
-function sprite(x, y, s, p, flip = false) {
-  s.forEach((row, j) => {
-    for (let k = 0; k < row.length; k++)
-      if (p[row[k]]) dot(x + (flip ? row.length - 1 - k : k), y + j, p[row[k]]);
-  });
-}
-const pikaArt = [
-  '    ###  ##     ',
-  '   #hoh##ho#    ',
-  '   #hrrhhro#    ',
-  '   #whhhhhhh#   ',
-  '  #whhhhhhhho#  ',
-  ' #whhhhhhhhhho# ',
-  ' #hh#hhhh#hhho# ',
-  ' #hh#hwwh#hhho# ',
-  ' #ppww##wwppho##',
-  ' #owwwwwwwhhoo#w',
-  '  #owwwwwwooos##',
-  '   ##ssoosss##  ',
-  '    ##   ##     ',
-];
-function pika(x, y, coat = 0.5, flip = false, hop = 0, baby = false, blink = false) {
-  const pal = {
-    '#': '#47332b',
-    h: mix('#b96634', '#fff3d2', coat),
-    r: '#e19176',
-    o: mix('#8b492b', '#ddba8c', coat),
-    s: mix('#6b4335', '#ad8461', coat),
-    w: '#fff4d5',
-    p: '#f09b77',
-  };
-  x = Math.round(x);
-  y = Math.round(y);
-  oval(x, y, 6, 1, '#243e3c65');
-  const art = baby
-    ? [
-        '   ##  ##    ',
-        '  #hr##rh#   ',
-        '  #whhhhho#  ',
-        ' #whhhhhho#  ',
-        ' #h#hhhh#ho# ',
-        ' #p#hwwh#po# ',
-        ' #ppw##wppo##',
-        ' #owwwwwwoo#w',
-        '  #oowwwos## ',
-        '   ##  ##    ',
-      ]
-    : pikaArt;
-  sprite(x - (baby ? 6 : 8), y - (baby ? 9 : 12) - hop, art, pal, flip);
-  if (blink && !baby) box(x + (flip ? -2 : -4), y - 6 - hop, 6, 1, pal.h);
-}
-function fir(x, y, s, snow = 0, hue = 0) {
-  x = Math.round(x);
-  y = Math.round(y);
-  let p =
-    hue > 0.5
-      ? ['#163e39', '#235746', '#387657', '#689445', '#b4c952']
-      : ['#153e40', '#1e5751', '#257266', '#4a9770', '#92bb64'];
-  oval(x + 2, y, 6, 2, '#193b3459');
-  box(x - 1, y - 9, 3, 10, '#503733');
-  box(x - 1, y - 6, 1, 6, '#ad6641');
-  let h = 13 + s * 3;
-  for (let j = 0; j < 4; j++) {
-    const r = Math.floor(5 + s * 0.64 - j * 0.91);
-    const b = y - 3 - Math.floor((j * (h - 3)) / 4),
-      t = j === 3 ? y - h - 3 : b - r - 2;
-    for (let k = b; k >= t; k--) {
-      let w = Math.round(r * ((k - t) / (b - t)) ** 1.38);
-      let v = rand(x, k, j);
-      if (k === b) {
-        box(x - w + 1, k, 2 * w - 1, 1, p[0]);
-        continue;
-      }
-      box(x - w - 1, k, w * 2 + 2, 1, p[0]);
-      box(x - w, k, 2 * w + 1, 1, p[1]);
-      box(x - w, k, w + 1, 1, p[2]);
-      if (w > 0) {
-        box(x - w, k, Math.ceil(w * 0.62), 1, p[3]);
-        if (v < 0.64) dot(x + 1, k, p[2]);
-      }
-      if (k > t + 1 && v > 0.57) dot(x - w - 1, k, p[3]);
-      if (k === t || v < 0.23) dot(x - w, k, p[4]);
-      if (snow > 0.35 && k < b - 1) {
-        box(x - w - 1, k, w + 2, 1, '#fffbe4');
-        box(x + 1, k, w, 1, '#bedbd8');
-      }
+
+function pLine(x0, y0, x1, y1, col, dash = 0, phase = 0) {
+  let ax = Math.round(x0);
+  let ay = Math.round(y0);
+  const bx = Math.round(x1);
+  const by = Math.round(y1);
+  const dx = Math.abs(bx - ax);
+  const dy = Math.abs(by - ay);
+  const sx = ax < bx ? 1 : -1;
+  const sy = ay < by ? 1 : -1;
+  let err = dx - dy;
+  let step = phase;
+  pen.fillStyle = col;
+  for (let i = 0; i < 1200; i++) {
+    if (!dash || step % (dash * 2) < dash) pen.fillRect(ax, ay, 1, 1);
+    if (ax === bx && ay === by) break;
+    const e2 = 2 * err;
+    if (e2 > -dy) {
+      err -= dy;
+      ax += sx;
     }
-  }
-}
-function shrub(x, y, s, hue, autumn = 0) {
-  const p =
-    autumn > 0.55
-      ? ['#704637', '#aa6433', '#de8132', '#f5aa37', '#ffda60']
-      : hue > 0.45
-        ? ['#385234', '#547530', '#84a237', '#b6c940', '#e4e968']
-        : ['#21513d', '#35774b', '#60a04e', '#8cc858', '#cae569'];
-  const r = 4 + s;
-  oval(x + 2, y, r, 2, '#29422655');
-  box(x - 1, y - 7, 3, 8, '#573e2d');
-  box(x - 1, y - 5, 1, 5, '#b16e41');
-  for (const [dx, dy, h] of [
-    [2, 0, 0],
-    [-3, -1, 1],
-    [0, -4, 2],
-  ]) {
-    const a = x + dx,
-      b = y - 5 - s + dy;
-    oval(a, b, r, r, p[0]);
-    oval(a, b - 1, r - 1, r - 1, p[1]);
-    oval(a - 1, b - 2, r - 2, r - 2, p[2]);
-    oval(a - 2, b - 3, r - 3, r - 3, p[3]);
-    for (let j = 0; j < 9; j++) {
-      const u = Math.floor(rand(x, y, h, j) * (2 * r - 1)) - r + 1;
-      const v = Math.floor(rand(y, x, h, j) * r) - r + 1;
-      if (u * u + v * v <= r * r) box(a + u, b + v, 2, 1, p[clamp(3 + Math.sign(-u) - (j % 2), 0, 4)]);
+    if (e2 < dx) {
+      err += dx;
+      ay += sy;
     }
+    step++;
   }
 }
-function rock(x, y, size = 2) {
-  oval(x + 1, y, size + 1, 1, '#28393566');
-  oval(x, y - 1, size, size - 1, '#475653');
-  oval(x - 1, y - 2, size - 1, Math.max(0, size - 2), '#8b9584');
-  box(x - size + 1, y - size, size, 1, '#efe2bf');
-}
-function herbs(x, y, r, flowers = true) {
-  const c = r > 0.55 ? '#ea7343' : r > 0.22 ? '#ffd243' : '#fff7df';
-  box(x, y - 3, 1, 4, '#4a7e36');
-  box(x - 2, y - 2, 2, 1, '#6c9227');
-  dot(x + 1, y - 1, '#397039');
-  if (flowers) {
-    box(x - 1, y - 4, 3, 2, c);
-    dot(x, y - 4, '#fff6a2');
+
+function pCurve(pts, col, dash = 0) {
+  for (let i = 0; i < pts.length - 1; i++) {
+    pLine(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], col, dash, i * 2);
   }
 }
-function bird(x, y, t) {
-  for (let d of [-1, 1]) {
-    box(x + d, y - 1, 2, 1, '#405455');
-    box(x + 3 * d, y - 2 + Math.round(Math.sin(t) * 1.4), 2, 1, '#405455');
+
+function pQuad(x0, y0, cx, cy, x1, y1, col, dash = 0, frac = 1) {
+  const n = Math.max(12, Math.ceil(Math.hypot(x1 - x0, y1 - y0) * 1.4));
+  const limit = Math.floor(n * clamp(frac, 0, 1));
+  pen.fillStyle = col;
+  for (let i = 0; i <= limit; i++) {
+    if (dash && i % (dash * 2) >= dash) continue;
+    const u = i / n;
+    const v = 1 - u;
+    const x = v * v * x0 + 2 * v * u * cx + u * u * x1;
+    const y = v * v * y0 + 2 * v * u * cy + u * u * y1;
+    pen.fillRect(Math.round(x), Math.round(y), 1, 1);
   }
-  box(x, y, 2, 1, '#304c50');
+  const lu = limit / n;
+  const lv = 1 - lu;
+  return [lv * lv * x0 + 2 * lv * lu * cx + lu * lu * x1, lv * lv * y0 + 2 * lv * lu * cy + lu * lu * y1];
 }
-// All art is plotted on a low-resolution pixel grid.
-const W = 600,
-  B = 360,
-  X = 373,
-  Y = 175,
-  gold = '#ffcf79',
-  milk = '#fff1c4',
-  sea = '#7eecd2';
-const buf = (w = W, h = B) => Object.assign(document.createElement('canvas'), { width: w, height: h });
-function stamp(c, src, x = 0, y = 0) {
-  c.drawImage(src, Math.round(x), Math.round(y));
-}
-function line(x, y, b, d, col) {
-  let steps = Math.ceil(Math.max(Math.abs(x - b), Math.abs(y - d)));
-  if (steps === 0) {
-    dot(x, y, col);
-    return;
-  }
-  for (let j = 0; j <= steps; j++) dot(x + ((b - x) * j) / steps, y + ((d - y) * j) / steps, col);
-}
-function orbit(cx, cy, a, b, phi, t, col, s = 0, end = TAU, skip = 1) {
-  const n = Math.ceil(a * (end - s) * 1.22);
-  for (let i = 0; i < n; i += skip) {
-    const q = s + (i * (end - s)) / n + t,
-      u = a * cos(q),
-      v = b * sin(q);
-    dot(cx + cos(phi) * u - sin(phi) * v, cy + cos(phi) * v + sin(phi) * u, col);
+
+function pEllipse(cx, cy, rx, ry, col, dash = 0, rot = 0) {
+  const cr = Math.cos(rot);
+  const sr = Math.sin(rot);
+  const n = Math.max(24, Math.ceil(TAU * Math.max(rx, ry) * 1.25));
+  pen.fillStyle = col;
+  for (let i = 0; i < n; i++) {
+    if (dash && i % (dash * 2) >= dash) continue;
+    const a = (i / n) * TAU;
+    const lx = Math.cos(a) * rx;
+    const ly = Math.sin(a) * ry;
+    pen.fillRect(Math.round(cx + lx * cr - ly * sr), Math.round(cy + lx * sr + ly * cr), 1, 1);
   }
 }
-function glow(x, y, r, c, f = 1) {
-  const g = pen.createRadialGradient(x, y, 0, x, y, r);
-  g.addColorStop(0, c);
-  g.addColorStop(0.3, c + '70');
-  g.addColorStop(1, c + '00');
+
+// Signature mark #1: Open ivory focus ring with clean top gap
+function drawOpenRing(cx, cy, r, col = CHALK) {
+  const n = Math.max(36, Math.ceil(TAU * r * 1.8));
+  pen.fillStyle = col;
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * TAU;
+    let diff = a + Math.PI / 2;
+    while (diff > Math.PI) diff -= TAU;
+    while (diff < -Math.PI) diff += TAU;
+    if (Math.abs(diff) < 0.24) continue;
+    pen.fillRect(Math.round(cx + Math.cos(a) * r), Math.round(cy + Math.sin(a) * r), 1, 1);
+  }
+  box(cx, cy - r - 1, 1, 1, col);
+}
+
+// Signature mark #2: Player preview square endpoint
+function drawPlayerTip(x, y, filled = true) {
+  if (filled) {
+    box(x - 1, y - 1, 3, 3, CHALK);
+  } else {
+    box(x - 2, y - 2, 5, 1, CHALK);
+    box(x - 2, y + 2, 5, 1, CHALK);
+    box(x - 2, y - 2, 1, 5, CHALK);
+    box(x + 2, y - 2, 1, 5, CHALK);
+    box(x - 1, y - 1, 3, 3, SPACE);
+  }
+}
+
+// Signature mark #3: Agent endogenous forecast — hollow joint + warm #F4B563 arcs + blunt ends
+function drawAgentForecast(fx, fy, cAx, cAy, eAx, eAy, cBx, cBy, eBx, eBy, t, chosenA = true) {
+  const pulse = 0.72 + 0.28 * (0.5 + 0.5 * Math.sin(t * 2.2));
+  const colA = chosenA ? FORECAST : '#cf9246';
+  const colB = !chosenA ? FORECAST : '#cf9246';
+  const tipA = pQuad(fx, fy, cAx, cAy, eAx, eAy, colA, chosenA ? 0 : 2, chosenA ? 1 : 0.94);
+  const tipB = pQuad(fx, fy, cBx, cBy, eBx, eBy, colB, !chosenA ? 0 : 2, !chosenA ? 1 : 0.94);
+  box(fx - 2, fy - 2, 5, 5, FORECAST);
+  box(fx - 1, fy - 1, 3, 3, SPACE);
+  if (pulse > 0.6) {
+    box(tipA[0] - 1, tipA[1] - 1, 2, 2, colA);
+    box(tipB[0] - 1, tipB[1] - 1, 2, 2, colB);
+  }
+}
+
+function pixelHalo(cx, cy, r, col, alpha = 0.35, seed = 1) {
+  const rr = Math.ceil(r);
   pen.save();
-  pen.globalCompositeOperation = 'lighter';
-  pen.globalAlpha = sat(f);
-  pen.fillStyle = g;
-  pen.fillRect(x - r, y - r, 2 * r, 2 * r);
+  pen.fillStyle = col;
+  for (let dy = -rr; dy <= rr; dy++) {
+    for (let dx = -rr; dx <= rr; dx++) {
+      const d = Math.hypot(dx, dy);
+      if (d > r) continue;
+      const f = (1 - d / r) ** 2 * alpha;
+      if (rand(Math.round(cx + dx), Math.round(cy + dy), seed, 77) < f) {
+        pen.fillRect(Math.round(cx + dx), Math.round(cy + dy), 1, 1);
+      }
+    }
+  }
   pen.restore();
 }
-function sunstar(x, y, r = 3, c = milk) {
-  glow(x, y, r * 3, c, 0.32);
-  box(x - r, y, r * 2 + 1, 1, c);
-  box(x, y - r - 1, 1, r * 2 + 3, c);
-  if (r >= 3) box(x - 1, y - 1, 3, 3, '#fffce1');
-}
-const field = Float32Array.from({ length: 256 * 256 }, (_, i) => R(i, 23));
-function grain(x, y) {
-  const a = Math.floor(x),
-    b = Math.floor(y);
-  let u = x - a,
-    v = y - b;
-  u = u * u * (3 - 2 * u);
-  v = v * v * (3 - 2 * v);
-  const f = (x, y) => field[(x & 255) + ((y & 255) << 8)];
-  return (
-    (1 - v) * ((1 - u) * f(a, b) + u * f(a + 1, b)) + v * ((1 - u) * f(a, b + 1) + u * f(a + 1, b + 1))
-  );
-}
-function neb(x, y) {
-  return (
-    grain(x, y) * 0.47 +
-    grain(x * 2 + 9, y * 2 + 11) * 0.26 +
-    grain(x * 4, y * 4) * 0.14 +
-    grain(x * 8, y * 8) * 0.08 +
-    grain(x * 16, y * 16) * 0.05
-  );
-}
-function pal(seq, n = 150) {
-  return Array.from({ length: n + 1 }, (_, i) => {
-    const q = (i / n) * (seq.length - 1),
-      j = Math.floor(q);
-    return mix(seq[j], seq[Math.min(j + 1, seq.length - 1)], q - j);
-  });
-}
-const ocean = pal(['#0c1830', '#1c4763', '#198693', '#4cbdb0', '#96e0c3']);
-const continent = pal(['#172934', '#35544a', '#6f965b', '#bfc46e', '#f6d18c']);
-const rockcolor = pal(['#231934', '#4e2932', '#984035', '#c86938', '#fea751']);
-function house(x, y, tall, n, s) {
-  const w = 4 + Math.floor(R(n, 21) * 3),
-    h = 5 + tall;
-  diamond(x + 1, y + 1, '#2b343168', 4);
-  box(x - w, y - h, w + 1, h, '#ffdfa4');
-  box(x + 1, y - h, w, h, '#b87950');
-  box(x - w + 1, y - 4, 2, 4, '#5a433a');
-  for (let t = 3; t < h; t += 4) {
-    box(x - 2, y - t - 1, 2, 2, '#734637');
-    box(x + 2, y - t - 1, 2, 2, '#fed371');
-  }
-  for (let i = 0; i < w; i++) {
-    box(x - w - 1 + i, y - h - i, w + 1 - i, 1, i % 2 ? '#eb7041' : '#ff9952');
-    box(x, y - h - i, w + 2 - i, 1, i === 0 ? '#6b3c3a' : '#9f4432');
-  }
-  if (n % 3 === 0)
-    for (let i = 0; i < 6; i++) {
-      let a = (i + s * 4) % 7;
-      box(x + 1 + sin(s + n + a) * 1.5, y - h - w - a, 2, 2, '#fffde589');
+
+function starburstKnot(cx, cy, r, coreCol = HOT, armCol = '#f2c88d') {
+  const x = Math.round(cx);
+  const y = Math.round(cy);
+  const n = Math.max(2, Math.round(r));
+  for (let i = -n; i <= n; i++) {
+    const fade = 1 - Math.abs(i) / (n + 1);
+    if (fade > 0.25) {
+      dot(x + i, y, fade > 0.65 ? coreCol : armCol);
+      dot(x, y + i, fade > 0.65 ? coreCol : armCol);
     }
+  }
+  box(x - 1, y - 1, 3, 3, coreCol);
 }
-// The path is evaluated from one floating-point playhead. A single world-to-screen
-// transform keeps successive points of interest on the camera axis across scales.
-const smooth = (a, b, v) => {
-  const x = sat((v - a) / (b - a));
-  return x * x * (3 - 2 * x);
-};
-const lerp = (a, b, u) => a + (b - a) * u,
-  geo = (a, b, u) => a * (b / a) ** u;
-let halfW = 360,
-  halfH = 220,
-  unit = 1,
-  pan = [0, 0],
-  zoom = 1,
-  followed = null,
-  hover = [],
-  planetAxis = 0;
-const beads = Array.from({ length: 11800 }, (_, k) => {
-  const r = R(k, 24),
-    d = R(k, 6) * TAU;
-  const x = R(k, 25) * 940 - 470,
-    y = R(k, 18) * 680 - 340;
-  const v = grain(x / 61, y / 61);
-  return {
-    r,
-    theta: r * 6.6 + ((k % 3) * TAU) / 3 + (R(k, 92) - 0.5) * (0.43 + R(k, 50) ** 2 * 3),
-    d,
-    x,
-    y,
-    s: (R(k, 42) - 0.5) * 12,
-    brightness: R(k, 13),
-    fx: x + 94 * (v - 0.5),
-    fy: y + 109 * (grain(x / 62 + 3, y / 60) - 0.5),
-    v,
-  };
-});
-const dust = Array.from({ length: 5900 }, (_, i) => [
-  R(i, 842),
-  R(i, 101) * 6.283,
-  (R(i, 54) - 0.5) * 9,
-]);
-const skyMap = buf(980, 680),
-  skyPen = skyMap.getContext('2d');
-function deepSky() {
-  const d = skyPen.createImageData(980, 680);
-  const colors = pal(['#020816', '#071325', '#13233f', '#273957', '#30636e', '#9c6170', '#edb580']);
-  const rgb = colors.map((c) => parseInt(c.slice(1), 16));
-  for (let y = 0; y < 680; y++)
-    for (let x = 0; x < 980; x++) {
-      const rid = neb(x / 153 + 43, y / 150 - 21),
-        m = neb(x / 85 + 5 * rid, y / 72 + rid * 3);
-      const band = 1 - sat(Math.abs(y - 340 + (x - 490) * 0.4 + 238 * (rid - 0.5)) / 208);
-      const j = 4 * (y * 980 + x),
-        color =
-          rgb[
-            Math.round(
-              150 * sat(0.04 + (m - 0.23) * (0.3 + band ** 1.55 * 1.16) + 0.06 * (R(x, y, 27) - 0.5)),
-            )
-          ];
-      d.data[j] = color >> 16;
-      d.data[j + 1] = (color >> 8) & 255;
-      d.data[j + 2] = color & 255;
-      d.data[j + 3] = 255;
-    }
-  skyPen.putImageData(d, 0, 0);
-  for (let i = 0; i < 4500; i++) {
-    skyPen.fillStyle = i % 9 ? '#bde0fb75' : '#ffdfacb0';
-    skyPen.fillRect(Math.round(R(i, 46) * 980), Math.round(R(i, 75) * 680), 1, 1);
+
+function drawBackdrop(s) {
+  box(0, 0, lw, lh, SPACE);
+  const count = 230;
+  for (let i = 0; i < count; i++) {
+    const x = Math.floor(rand(s.seed, i, 11) * lw);
+    const y = Math.floor(rand(s.seed, i, 12) * lh);
+    const b = rand(s.seed, i, 13);
+    dot(x, y, b > 0.91 ? '#e8e2d0' : b > 0.56 ? '#5c7894' : '#24354c');
   }
 }
-deepSky();
-const skyWarm = buf(880, 590);
-function earlySky() {
-  const im = skyWarm.getContext('2d'),
-    d = im.createImageData(880, 590);
-  const colors = pal(['#080e23', '#241a35', '#5e2846', '#ba4240', '#f08036', '#ffc76a', '#ffedac']);
-  const rgb = colors.map((c) => parseInt(c.slice(1), 16));
-  for (let y = 0; y < 590; y++)
-    for (let x = 0; x < 880; x++) {
-      const u = x - 440,
-        v = y - 295,
-        r = Math.hypot(u, v);
-      const a = neb(u / 120 + 12, v / 100 + 7),
-        b = neb(u / 61 + a * 5, v / 70 + a * 4);
-      const n = neb(u / 56 + 3 * b, v / 45 + 2 * b);
-      const hot = sat(1.33 - r / 227);
-      const j = 4 * (y * 880 + x),
-        q =
-          rgb[
-            Math.round(
-              150 *
-                sat(
-                  0.03 +
-                    0.36 * hot +
-                    0.3 * b +
-                    0.14 * n +
-                    0.54 * (1 - Math.abs(2 * a - 1)) ** 4 * hot +
-                    0.34 * (n - 0.5) +
-                    0.21 * (b - 0.5) +
-                    R(x, y, 178) * 0.042,
-                ),
-            )
-          ];
-      d.data[j] = q >> 16;
-      d.data[j + 1] = (q >> 8) & 255;
-      d.data[j + 2] = q & 255;
-      d.data[j + 3] = 255;
-    }
-  im.putImageData(d, 0, 0);
+
+function addHit(id, x, y, r, kind, title, detail, ref = {}) {
+  hits.push({ id, x, y, r, kind, title, detail, ...ref });
 }
-earlySky();
-function sky(s, p) {
-  const a = 1 + smooth(0, 4, p) * 0.19;
-  const w = (2 * halfW) / unit,
-    h = (2 * halfH) / unit;
-  pen.drawImage(skyMap, (-w * a) / 2 - 16, (-h * a) / 2 - 16, w * a + 32, h * a + 32);
-  if (p < 2.8) {
-    const b = 1 + smooth(0, 2.8, p) * 0.52;
-    pen.globalAlpha = 1 - smooth(0.05, 2.12, p);
-    pen.drawImage(skyWarm, (-w * b) / 2 - 3, (-h * b) / 2 - 3, w * b + 6, h * b + 6);
-    pen.globalAlpha = 1;
-  }
-  for (let k = 0; k < 148; k++) {
-    let u = 0.65 + 0.35 * sin(k * 31 + s * 0.52),
-      x = R(k, 306) * 880 - 440,
-      y = R(k, 560) * 560 - 280;
-    if (k % 6 === 0 && p > 1.55) sunstar(x, y, 1 + Math.round(1.5 * u), k % 2 ? '#f7c678' : '#daf8ff');
-    else dot(x, y, k % 2 ? '#e9e4b9a0' : '#fbe4ffa0');
-  }
+
+function regionScreen(r) {
+  const sc = Math.min(lw / 560, lh / 315);
+  return [lw * 0.5 + r.x * sc, lh * 0.49 + r.y * sc];
 }
-function spiral(s, p) {
-  const contraction = smooth(0.79, 3.35, p),
-    rot = p * 0.52 + 0.03 * sin(s * 0.4),
-    scale = geo(1, 31, smooth(3.32, 4.32, p)),
-    focus = smooth(3.24, 4.15, p),
-    ca = cos(-0.38),
-    sa = sin(-0.38);
-  const tx = cos(rot + 3.38) * 86,
-    ty = sin(rot + 3.38) * 45;
-  const shiftX = -focus * scale * (ca * tx - sa * ty),
-    shiftY = -focus * scale * (sa * tx + ca * ty);
-  const offset = [shiftX + (ca * tx - sa * ty) * scale, shiftY + (sa * tx + ca * ty) * scale];
-  const vis = 1 - smooth(3.96, 4.48, p);
-  if (vis <= 0) return offset;
-  const hot = 1 - smooth(0.05, 1.95, p);
-  if (hot > 0) {
-    const rad = 116 + 22 * sin(p * 1.52);
-    glow(0, 0, 232, '#ff7b1b', hot * 0.49);
-    pen.globalAlpha = hot;
-    for (let i = 0; i < 4; i++)
-      orbit(0, 0, rad + 14 * i, rad + 14 * i, 0, 0.03 * s, '#ffdb8677', 0, TAU, i % 2 ? 5 : 1);
-    for (let i = 0; i < 360; i++) {
-      let theta = (i * TAU) / 360 + 0.07 * p;
-      if (i % 4 === 0)
-        line(
-          cos(theta) * (rad + 28),
-          sin(theta) * (rad + 28),
-          cos(theta) * (rad + (i % 20 === 0 ? 36 : 31)),
-          sin(theta) * (rad + (i % 20 === 0 ? 36 : 31)),
-          '#ffedac8b',
-        );
-    }
-    pen.globalAlpha = 1;
+
+function renderCosmic(s, t, obs, preview) {
+  drawBackdrop(s);
+  const early = s.cosmos.Tcmb > 3000;
+
+  if (typeof document !== 'undefined') {
+    document.body.classList.toggle('bright', early);
   }
-  const heat = ['#ffb349b0', '#ffde86d9', '#fcc67499', '#ffefb2ce', '#fff4ab', '#ffaa5c9a'];
-  const cool = ['#8cc4dedd', '#d8bbcdaf', '#72abeacc', '#9385c798', '#ffe3abca', '#eaa6b5b0'];
-  const phase = smooth(0.5, 2, p);
-  const swatches = heat.map(
-    (c, i) => mix(c.slice(0, 7), cool[i].slice(0, 7), phase) + cool[i].slice(7),
-  );
-  const b0 = smooth(2.26, 3.44, p);
-  if (b0 > 0.001 && scale < 6) glow(shiftX, shiftY, 126 * scale, '#7050ab', 0.5 * b0);
-  pen.globalAlpha = vis;
-  for (let k = 0; k < beads.length; k++) {
-    const z = beads[k];
-    let x = z.fx + sin(z.y * 0.06 + s * 0.19 + p) * 6,
-      y = z.fy + cos(z.x * 0.04 + s * 0.15) * 7;
-    const rr = z.r ** 1.33 * 194;
-    const a = z.theta + rot;
-    const gx = cos(a) * rr,
-      gy = sin(a) * rr * 0.54 + z.s;
-    const dx = lerp(x, ca * gx - sa * gy, contraction) * scale + shiftX,
-      dy = lerp(y, sa * gx + ca * gy, contraction) * scale + shiftY;
-    if (Math.abs(dx) > 570 || Math.abs(dy) > 380) continue;
-    if (k % 313 === 0 && contraction > 0.15 && z.r > 0.18)
-      sunstar(dx, dy, 1 + Math.round(1.6 * z.brightness), k % 2 ? milk : '#b3e8ff');
-    else dot(dx, dy, swatches[k % 6]);
-  }
-  pen.globalAlpha = 1;
-  if (b0 > 0 && scale < 6) {
-    glow(shiftX, shiftY, 66 * scale, '#ff9454', b0 * vis);
-    glow(shiftX, shiftY, 31 * scale, '#ffeda5', b0 * vis);
-  }
-  if (hot > 0.001) {
-    const r = 87 + smooth(0, 1.3, p) * 48;
-    for (let i = 0; i < 3500; i++) {
-      const z = beads[i],
-        theta = z.d + 0.015 * s;
-      const d = (0.33 + z.r * 0.68) * (r + 38 * sin(theta * 3 + p) + 10 * sin(theta * 8 + s * 0.3));
-      pen.globalAlpha = hot;
-      dot(d * cos(theta), d * sin(theta), i % 4 ? gold : milk);
-    }
-    pen.globalAlpha = 1;
-    glow(0, 0, 82, '#ff5c12', hot * 0.8);
-    glow(0, 0, 33, '#ffca65', hot * 0.9);
-  }
-  return offset;
-}
-function solar(s, p, sun) {
-  const zoomIn = smooth(4.42, 5.28, p),
-    phase = geo(0.002, 1, smooth(3.45, 4.19, p)),
-    radius = geo(1, 14, zoomIn);
-  const a0 = -0.29,
-    c = cos(a0),
-    e = sin(a0);
-  const angle = (p, i) =>
-    0.38 + i * 2.57 + (Math.min(p, 5.29) - 4.6) * (4.8 - i * 0.66) + 0.055 * sin(s * 0.55);
-  const place = (i) => {
-    const r = (50 + i * 36) * radius * phase,
-      a = angle(p, i);
-    const dx = r * cos(a),
-      dy = r * 0.37 * sin(a);
-    return [dx * c - dy * e, dx * e + dy * c];
-  };
-  const [px, py] = place(2),
-    x = sun[0] - px * zoomIn,
-    y = sun[1] - py * zoomIn;
-  if (p < 5.28) {
-    const opacity = smooth(3.22, 3.67, p);
+
+  if (early || s.year < 8e6) {
     pen.save();
-    pen.translate(x, y);
-    pen.globalAlpha = opacity;
-    const len = phase * radius;
-    for (const [r0, theta, z] of dust) {
-      const r = (16 + r0 * 198) * len,
-        q = theta + (Math.min(5, p) * 2.5) / (0.6 + r0) + s * 0.039;
-      const dx = r * cos(q),
-        dy = r * 0.37 * sin(q) + z * len;
-      if (r0 > 1 - smooth(4.19, 5.12, p) * 0.99) continue;
-      dot(c * dx - e * dy, e * dx + c * dy, z < 1 ? '#efb977a9' : '#d8793c9a');
+    pen.globalAlpha = early ? 1 : clamp(1 - Math.log10(s.year / 380000) / 1.32);
+    const grid = s.perturbation?.grid || [];
+    const cols = s.perturbation?.cols || 16;
+    const rows = s.perturbation?.rows || 10;
+    const cellW = lw / cols;
+    const cellH = lh / rows;
+    for (let y = 0; y < lh; y += 2) {
+      for (let x = 0; x < lw; x += 2) {
+        const cx = Math.min(cols - 1, Math.floor(x / cellW));
+        const cy = Math.min(rows - 1, Math.floor(y / cellH));
+        const d = grid[cy * cols + cx] || 0;
+        const n = fbm(x * 0.035 + t * 0.08, y * 0.035 - t * 0.04, s.seed);
+        const micro = (rand(x, y, s.seed, 19) - 0.5) * 0.08;
+        const v = clamp(0.18 + n * 0.78 + d * 0.9 + micro);
+        const col =
+          v < 0.42
+            ? mixHex('#854c2b', '#c78a4a', v / 0.42)
+            : v < 0.78
+              ? mixHex('#c78a4a', '#ecc88d', (v - 0.42) / 0.36)
+              : mixHex('#ecc88d', HOT, (v - 0.78) / 0.22);
+        box(x, y, 2, 2, col);
+      }
     }
-    if (phase > 0.12) {
-      for (let k = 0; k < 5; k++) {
-        let [xx, yy] = place(k);
-        const r = (50 + k * 36) * len;
-        orbit(0, 0, r, r * 0.37, a0, 0, '#ffdd9858', 0, TAU, r < 450 ? 1 : 4);
-        if (k !== 2) {
-          const d = Math.round((k + 2) * len * smooth(3.9, 4.56, p));
-          if (d) {
-            oval(xx, yy, d, d, '#412945');
-            oval(xx - 1, yy - 1, d - 1, d - 1, ['#f9be72', '#ee8e56', '', '#da7855', '#e2ac84'][k]);
+    pen.restore();
+    if (early) {
+      const pk = regionScreen(s.regions[7]);
+      const expandR = 11 + clamp(Math.log10(1 + s.year) / 5.5) * 14;
+      drawOpenRing(pk[0], pk[1], expandR, '#22170e');
+      addHit(
+        'region:7',
+        pk[0],
+        pk[1],
+        22,
+        'region',
+        s.regions[7].name,
+        'Comoving density peak · Tcmb ' + s.cosmos.Tcmb.toPrecision(3) + ' K',
+        { regionId: 7 },
+      );
+      return;
+    }
+  }
+
+  const isRegionView = obs?.mode === 'region';
+  const regionPts = s.regions.map(regionScreen);
+
+  // Subtle deep cosmic haze along the filament spine (replaces noisy post-recombination confetti!)
+  const seenEdge = new Set();
+  for (const r of s.regions) {
+    const p0 = regionPts[r.id];
+    for (const nid of r.neighbors) {
+      const key = r.id < nid ? r.id + ':' + nid : nid + ':' + r.id;
+      if (
+        seenEdge.has(key) ||
+        (isRegionView && (!obs.regionViews[r.id].visible || !obs.regionViews[nid].visible))
+      )
+        continue;
+      seenEdge.add(key);
+      const p1 = regionPts[nid];
+      const mx = (p0[0] + p1[0]) * 0.5;
+      const my = (p0[1] + p1[1]) * 0.5;
+      const nx = -(p1[1] - p0[1]);
+      const ny = p1[0] - p0[0];
+      const len = Math.max(1, Math.hypot(nx, ny));
+      const bend = (rand(s.seed, r.id, nid, 55) - 0.5) * 0.46;
+      const cx = mx + (nx / len) * len * bend;
+      const cy = my + (ny / len) * len * bend;
+
+      const count = Math.min(340, Math.floor(len * 3.1));
+      for (let i = 0; i < count; i++) {
+        const u = rand(s.seed, i, r.id, nid, 1);
+        const v = 1 - u;
+        const bx = v * v * p0[0] + 2 * v * u * cx + u * u * p1[0];
+        const by = v * v * p0[1] + 2 * v * u * cy + u * u * p1[1];
+
+        const g1 = rand(s.seed, i, r.id, nid, 2) + rand(s.seed, i, r.id, nid, 5) - 1;
+        const g2 = rand(s.seed, i, r.id, nid, 3) + rand(s.seed, i, r.id, nid, 6) - 1;
+        const width = 14 + 9 * Math.sin(u * Math.PI);
+        const px = bx + g1 * width;
+        const py = by + g2 * width * 0.85;
+        const br = rand(s.seed, i, r.id, nid, 4);
+        const core = Math.abs(g1) + Math.abs(g2) < 0.42;
+        const col = core && br > 0.72 ? '#dde7ee' : br > 0.56 ? GAS : br > 0.24 ? '#3d698c' : '#192f4d';
+        dot(px, py, col);
+      }
+    }
+  }
+
+  // Knots (nebula halo + diffraction starburst + IR shift)
+  for (const r of s.regions) {
+    const [kx, ky] = regionPts[r.id];
+    const rv = isRegionView ? obs.regionViews[r.id] : null;
+    if (isRegionView && !rv?.visible) continue;
+    const ir = rv ? rv.irExcess || 0 : r.irExcess || 0;
+    const act = rv ? rv.activity || 0 : r.activity || 0;
+    const massScale = clamp((rv ? rv.inferredMass : r.mass) / 1.8, 0.55, 1.35);
+
+    const haloCount = Math.round(230 * massScale);
+    for (let i = 0; i < haloCount; i++) {
+      const a = rand(s.seed, r.id, i, 90) * TAU;
+      const rad = rand(s.seed, r.id, i, 91) ** 1.55 * 22 * massScale;
+      const px = kx + Math.cos(a) * rad;
+      const py = ky + Math.sin(a) * rad * 0.86;
+      const warm = act > 0.05 && rand(s.seed, r.id, i, 92) < clamp(ir * 1.1);
+      dot(px, py, warm ? (rad < 7 ? FORECAST : MINERAL) : rad < 7 ? HOT : GAS);
+    }
+    if (r.settlers && !isRegionView) galaxy(s, t, r, null, [kx, ky]);
+    if (ir > 0.1) pixelHalo(kx, ky, 15 + ir * 14, MINERAL, clamp(ir * 0.5), r.id + 3);
+    starburstKnot(kx, ky, 4 + massScale * 4, act > 0.1 ? '#ffead0' : HOT, ir > 0.2 ? FORECAST : GAS);
+
+    const ageLabel =
+      isRegionView && rv && !rv.self
+        ? 'Light age ' + rv.ageGyr.toFixed(1) + ' Gyr · inferred mass ' + rv.inferredMass.toFixed(2)
+        : r.plannerMode === 'autonomous'
+          ? 'Autonomous · IR ' +
+            Math.round(ir * 100) +
+            '% · ' +
+            (r.unbound ? r.comovingDistGly.toFixed(1) + ' Gly' : 'bound cluster')
+          : r.plannerMode === 'centralized' && !r.hubAlive
+            ? 'Hub lost · collectors active, no new forecasts'
+            : (r.unbound ? r.comovingDistGly.toFixed(1) + ' Gly' : 'Bound filament knot') +
+              ' · mass ' +
+              r.mass.toFixed(2);
+    addHit('region:' + r.id, kx, ky, 18, 'region', r.name, ageLabel, { regionId: r.id });
+  }
+
+  if (!isRegionView && s.regions[7]?.activity > 0.05) {
+    const p7 = regionPts[7];
+    const p10 = regionPts[10];
+    const p13 = regionPts[13];
+    for (const tr of s.transmissions) {
+      if (tr.delivered || (tr.kind === 'beacon' && tr.from % 3)) continue;
+      const a = regionPts[tr.from];
+      const b = regionPts[tr.to];
+      const mx = (a[0] + b[0]) * 0.5;
+      const my = Math.min(a[1], b[1]) - 18;
+      const frac = clamp((s.year - tr.emittedAt) / Math.max(1, tr.arriveAt - tr.emittedAt));
+      const tip = pQuad(
+        a[0],
+        a[1],
+        mx,
+        my,
+        b[0],
+        b[1],
+        tr.isReply ? SHALLOWS : CHALK,
+        tr.canReturn ? 0 : 2,
+        frac,
+      );
+      box(tip[0] - 1, tip[1] - 1, 2, 2, tr.isReply ? SHALLOWS : CHALK);
+    }
+    if (preview && preview.paths?.length === 2 && preview.title === 'High-gain transmission') {
+      pQuad(p7[0], p7[1], (p7[0] + p10[0]) * 0.5, Math.min(p7[1], p10[1]) - 24, p10[0], p10[1], CHALK, 0, 1);
+      drawPlayerTip(p10[0], p10[1], true);
+      pQuad(p7[0], p7[1], (p7[0] + p13[0]) * 0.5, Math.min(p7[1], p13[1]) - 34, p13[0], p13[1], CHALK, 2, 1);
+      drawPlayerTip(p13[0], p13[1], false);
+    }
+  }
+
+  const parcelActive =
+    !isRegionView && s.parcel && !s.parcel.resolved && firstEvent(s, 'clear') && s.host === null;
+  if (parcelActive) {
+    const [fx, fy] = regionPts[4];
+    const [txA, tyA] = regionPts[7];
+    const [txB, tyB] = regionPts[1];
+    pQuad(fx, fy, (fx + txA) * 0.5, Math.min(fy, tyA) - 24, txA, tyA, CHALK, 0, 1);
+    drawPlayerTip(txA, tyA, true);
+    pQuad(fx, fy, (fx + txB) * 0.5, fy - 16, txB, tyB, CHALK, 2, 1);
+    drawPlayerTip(txB, tyB, false);
+    drawOpenRing(fx, fy, 13, CHALK);
+    box(fx - 2, fy - 2, 5, 5, CHALK);
+    box(fx - 1, fy - 1, 3, 3, SPACE);
+    addHit('parcel', fx, fy, 20, 'parcel', 'Gas capture', 'Shear velocity determines capture basin');
+  }
+
+  for (const r of s.regions) {
+    const fc = isRegionView ? obs.regionViews[r.id]?.forecast : r.forecast;
+    if (!fc) continue;
+    const [fx, fy] = regionPts[r.id];
+    const bend1 = 22 + ((r.id * 7) % 14);
+    const bend2 = 16 + ((r.id * 5) % 12);
+    const swing = Math.sin(t * 0.35 + r.id) * 3;
+    drawAgentForecast(
+      fx,
+      fy,
+      fx + bend1 * 0.65,
+      fy - 14 + swing,
+      fx + bend1 + 12,
+      fy - 4 + swing,
+      fx + bend2 * 0.65,
+      fy - 4 - swing * 0.5,
+      fx + bend2 + 12,
+      fy + 16,
+      t + r.id,
+      fc.chosen === 'A' || fc.chosen === 'near_reply',
+    );
+  }
+
+  if (isRegionView) {
+    const tile = 6;
+    const visiblePts = obs.visibleIds.map((id) => regionPts[id]);
+    for (let y = 0; y < lh; y += tile) {
+      for (let x = 0; x < lw; x += tile) {
+        const cx = x + tile * 0.5;
+        const cy = y + tile * 0.5;
+        let minD = 1e9;
+        for (const [vx, vy] of visiblePts) {
+          const d = Math.hypot(cx - vx, cy - vy);
+          if (d < minD) minD = d;
+        }
+        const jitter = (rand(x, y, obs.regionId, 808) - 0.5) * 32;
+        if (minD + jitter >= 56) {
+          const stray = rand(x, y, obs.regionId, 909);
+          if (stray > 0.962) {
+            box(x, y, tile, tile, '#0e1a2e');
+            dot(x + 2, y + 2, stray > 0.985 ? GAS : '#395273');
+          } else {
+            box(x, y, tile, tile, SPACE);
           }
         }
       }
     }
-    pen.restore();
-    if (Math.abs(x) < 650) {
-      glow(x, y, Math.min(155, 10 + 64 * len), '#ff7b28', opacity * 0.92);
-      glow(x, y, Math.min(85, 3 + 33 * len), '#ffe563', opacity);
-      if (phase > 0.08) oval(x, y, Math.round(10 * len), Math.round(10 * len), milk);
-    }
+    const selfPt = regionPts[obs.regionId];
+    drawOpenRing(selfPt[0], selfPt[1], 19, CHALK);
+  } else if (!parcelActive && s.regions[7]?.activity > 0.05) {
+    const fPt = regionPts[7];
+    drawOpenRing(fPt[0], fPt[1], 19, CHALK);
   }
-  return [x + px, y + py];
-}
-// Hemisphere texture, centered on the same patch of ocean as the ground model.
-let globeKey = '',
-  planet = buf(261, 261);
-function drawEarth(x, y, r, p, s, state) {
-  if (r < 0.5) return;
-  const spin = 0.72 + smooth(4.28, 5.29, p) * 1.6 + smooth(11, 12.3, p) * 0.5,
-    wet = smooth(4.95, 5.62, p) * clamp((state.world?.water || 0) * 2.6);
-  const key =
-    Math.floor(spin * 110) +
-    '_' +
-    Math.floor(wet * 50) +
-    '_' +
-    Math.floor((state.world?.ice || 0) * 10) +
-    '_' +
-    Math.floor((state.world?.oxygen || 0) * 6) +
-    '_' +
-    state.seed;
-  if (key !== globeKey) {
-    globeKey = key;
-    const c = planet.getContext('2d'),
-      image = c.createImageData(261, 261),
-      d = image.data;
-    for (let yy = -128; yy <= 128; yy++)
-      for (let xx = -128; xx <= 128; xx++) {
-        const dist = (xx * xx + yy * yy) / 16384;
-        if (dist > 1) continue;
-        const z = Math.sqrt(1 - dist),
-          lat = Math.asin(yy / 128),
-          lng = Math.atan2(xx / 128, z) + spin;
-        const xn = cos(lng) * cos(lat) * 4,
-          zn = sin(lng) * cos(lat) * 4;
-        const n =
-          neb(xn + 12 + (state.seed % 49) + zn * 0.31, zn * 0.64 + lat * 4 + 21) -
-          0.37 * sat(1 - dist * 48);
-        const daylight = sat(0.24 + 0.75 * ((-xx * 0.76) / 128 - (yy * 0.25) / 128 + z * 0.64));
-        const clouds = grain(xn + lat * 3 + zn * 0.25, lat * 12 + zn * 0.8 + 4 * n);
-        let landColor =
-          n > 0.515
-            ? continent[Math.round(sat(n * 0.86 + 0.55 * daylight - 0.22) * 150)]
-            : ocean[Math.round(sat(n * 0.96 + 0.42 * daylight - 0.1) * 150)];
-        if ((clouds > 0.74 && dist > 0.035) || Math.abs(lat) > 1.16 + 0.28 * n)
-          landColor = clouds > 0.79 ? '#fff8d9' : '#c9e0d5';
-        const lava =
-          Math.abs(n - 0.49) < 0.019
-            ? '#ffad38'
-            : rockcolor[Math.round(sat(n * 0.78 + daylight * 0.45) * 150)];
-        if (n > 0.515 && clouds < 0.74)
-          landColor = mix('#ae8563', landColor, clamp((state.world?.biomass || 0) / 170));
-        if (Math.abs(lat) > 1.55 - (state.world?.ice || 0) * 1.6) landColor = '#e1f4f9';
-        let v = wet === 1 ? landColor : mix(lava, landColor, wet);
-        if (daylight < 0.73) v = mix(v, '#09142b', Math.round((1 - daylight / 0.73) * 11) / 12);
-        if (z < 0.16 && daylight > 0.4) v = wet > 0.5 ? '#e1f5d2' : '#ffcf83';
-        const i = ((yy + 130) * 261 + xx + 130) * 4,
-          col = parseInt(v.slice(1), 16);
-        d[i] = col >> 16;
-        d[i + 1] = (col >> 8) & 255;
-        d[i + 2] = col & 255;
-        d[i + 3] = 255;
-      }
-    c.putImageData(image, 0, 0);
-  }
-  if (r < 360) glow(x, y, r * 1.55, wet > 0.55 ? '#279dad' : '#dd5421', 0.65);
-  pen.drawImage(planet, x - r * 1.02, y - r * 1.02, r * 2.04, r * 2.04);
-  if (r > 18 && r < 360) orbit(x, y, r * 1.014, r * 1.014, 0, 0, '#9af5e8a0');
 }
 
-// Framing only. Each zoom is anchored to a solved process or an actual
-// historical event. None of these coordinates feed back into the solver.
-function framing(s) {
-  const a = s.clouds[s.host],
-    w = s.world;
-  if (!first(s, 'clear')) return 1.45 * sat(Math.log10(1 + s.year * 1e5) / 10.6);
-  if (!first(s, 'ignite')) return 1.45 + 1.56 * sat(Math.log(s.year / 380000) / 8.4);
-  if (!a) return 3.08 + 0.24 * sat(s.bursts / 22);
-  if (!w) return 3.38 + 1.35 * sat(a.rocks / 0.12);
-  if (!first(s, 'ocean')) return 4.75 + 0.69 * sat((1380 - w.temp) / 1020);
-  if (!first(s, 'life')) return 5.49 + 0.62 * sat(w.gradient / 2.1);
-  if (!first(s, 'air')) return 6.2 + 0.7 * sat((0.17 - w.sink + w.oxygen) / 0.33);
-  if (!first(s, 'forest')) return 7 + 0.95 * sat(w.adapt / 0.6);
-  if (!first(s, 'sense')) return 8.05 + 0.41 * sat(w.biomass / 230);
-  if (!first(s, 'village')) return 8.55 + 0.52 * sat(w.insight / 6);
-  if (!w.device) return 9.17 + 0.86 * sat(w.archive.length / 8);
-  if (!s.nodes.length) return 10.14 + 0.55 * sat(w.device.n / 18);
-  if (!first(s, 'launch')) return 10.75 + 0.65 * sat((s.year - s.nodes[0].born) / 225);
-  return 11.5 + 1.3 * sat((s.year - first(s, 'launch').year) / 970) + 0.65 * sat(s.nodes.length / 26);
-}
-let filtered = false;
-const hits = [],
-  mark = (id, x, y, r, title, text, parent, cell) =>
-    hits.push({ id, x, y, r, title, text, parent, cell });
-const grid = (i, z = 0) => {
-  const [x, y] = position(i);
-  return [(x - y - 16) * 3, (x + y - 79) * 1.5 - z];
-};
-const wetColors = pal(['#0d2849', '#145777', '#138391', '#35b4aa', '#86e6c2', '#ffec99']);
-const soilColors = pal(['#dca967', '#a17551', '#846751', '#725851', '#ac9482', '#ffdec2']);
-const leaves = pal(['#86a450', '#78a84c', '#488542', '#377040', '#244948']);
-const figures = Array.from({ length: 96 * 64 }, (_, i) => i).sort(
-  (a, b) => (a % 96) + Math.floor(a / 96) - ((b % 96) + Math.floor(b / 96)),
-);
-const band = (p, f) => Math.round(sat(f) * 150);
-function surface(s, time, p) {
-  let w = s.world;
-  if (!w) return;
-  if (filtered)
-    w = {
-      ...w,
-      mat: [],
-      animals: [],
-      towns: [],
-      device: null,
-      forest: {},
-      sediment: Object.fromEntries(filterRecord(s).fossils.map((f) => [f.i, 1])),
-    };
-  const m = terrain(s.seed),
-    appear = smooth(5.4, 5.97, p) * (1 - smooth(10.62, 11.14, p));
-  if (!appear) return;
-  const dive = smooth(5.68, 6.2, p) * (1 - smooth(6.8, 8.05, p));
-  const mag = geo(0.003, 1, appear) * geo(1, 4, dive);
-  const shift = 10 * dive,
-    night = smooth(9.25, 10.37, p);
-  const project = (i, h = 0) => {
-    const [x, y] = grid(i, h);
-    return [x * mag, (y - shift) * mag];
-  };
-  const ground = (i) => Math.max(0, Math.round(m.elevation[i] * 9));
-  const anchor = (id, i, r, title, text, parent, h = ground(i)) => {
-    const [x, y] = project(i, h);
-    mark(id, x, y, r * mag, title, text, parent, i);
-  };
-  pen.save();
-  pen.scale(mag, mag);
-  pen.translate(0, -shift);
-  const tideHeight = (i) => (s.flags.closed && m.basin[i] ? -0.22 : w.tide);
-  const colorWet = w.oxygen > 0.1 ? '#bafee469' : '#ffd98966';
-  const dark = clamp(0.58 * night + w.ash * 0.59);
-  for (const i of figures) {
-    const [x, y] = grid(i);
-    if (Math.abs(x * mag) > 610 || Math.abs((y - shift) * mag) > 385) continue;
-    const z = m.elevation[i],
-      water = tideHeight(i),
-      h = ground(i),
-      q = R(i, s.seed, 86);
-    const shore = z < water;
-    const wall = i % 96 === 95 || Math.floor(i / 96) === 63;
-    if (wall) {
-      box(x - 3, y, 6, 9, '#29354a');
-      box(x - 3, y + 2, 6, 4, '#45515b');
-      box(x - 3, y + 4, 6, 1, '#937263');
-      dot(x, y + 7, '#74716c');
-    }
-    if (h > 1) box(x - 3, y - h, 6, h, '#73533e');
-    let col;
-    if (shore) col = wetColors[band(0, 0.7 + z * 0.165 + q * 0.105 + 0.024 * sin(i + time * 1.3))];
-    else if (w.forest[i]) col = leaves[band(0, w.forest[i] * 0.68 + q * 0.31)];
-    else col = soilColors[band(0, z * 0.29 + 0.14 * q)];
-    if (s.flags.closed && m.basin[i] && Math.floor(i / 96) >= 40) col = '#c39b6c';
-    if (w.ice > q * 0.99 + 0.01) col = '#d0e7df';
-    const y0 = y - h;
-    diamond(x, y0, col, 1);
-    box(x - 3, y0, 6, 1, col);
-    box(x - 2, y0 - 1, 4, 1, col);
-    if (shore && q > 0.81) box(x - 1, y0, 2, 1, colorWet);
-    if (!shore && q > 0.79 && !w.forest[i]) dot(x, y0 - 1, '#ffce8078');
-    if (w.sediment[i]) box(x - 2, y0 - 1, 4, 1, '#ffbd67');
-    if (w.forest[i] > 0.43 && q > 0.74 && w.ice < 0.6) {
-      if (z > 1.15) fir(x, y0, Math.floor(q * 2), w.ice, R(i, 809));
-      else shrub(x, y0, 1, R(i, 34), w.ash);
-    }
-  }
-  if (w.carbon > 0.01) {
-    for (let i = 0; i < 96; i++) {
-      const [x, y] = grid(i + 63 * 96);
-      if (R(s.seed, i, 66) < 0.84) box(x - 3, y + 4, 6, 1 + Math.round(w.carbon * 4), '#10141f');
-    }
-  }
-  for (const a of w.mat) {
-    const [x, y] = grid(a.i, ground(a.i));
-    const c = ['#ffba64', '#7cfadb', '#ece78b'][a.trait];
-    box(x - 1, y - 1, 3, 2, '#173645');
-    box(x - 1, y - 1, a.shut ? 1 : 3, 1, c);
-    if (a.producer && !a.shut) dot(x + 1, y - 2, milk);
-    if (dive > 0.5 && a.id % 3 === 0) {
-      orbit(x, y - 1, 2.1, 1.45, sin(a.i + time * 0.23) * 0.4, 0, c);
-      if (!a.shut) dot(x - 2, y - 1 + sin(time * 2 + a.i), milk);
-    }
-    anchor(
-      'm' + a.id,
-      a.i,
-      1.6,
-      'Family ' + a.root + ' · G' + a.g,
-      ['Reactive', 'Rhythmic', 'Learning'][a.trait] +
-        ' · ' +
-        (a.shut ? 'closed' : 'feeding') +
-        ' · ' +
-        a.energy.toFixed(2) +
-        ' energy' +
-        (a.producer ? ' · oxygen producer' : ''),
-      first(s, 'life')?.id,
-    );
-  }
-  for (const f of w.fossils) {
-    const [x, y] = grid(f.i, ground(f.i));
-    box(x - 2, y + 1, 4, 1, gold);
-    anchor(
-      'f' + f.root,
-      f.i,
-      2,
-      'Mineral band · family ' + f.root,
-      'A trace of generation ' +
-        f.g +
-        ' remains here. ' +
-        (w.trace?.root === f.root ? 'A gauge was calibrated from this band.' : ''),
-      first(s, 'fossil')?.id,
-    );
-  }
-  for (const a of w.animals) {
-    const [x, y] = grid(a.i, ground(a.i)),
-      [bx, by] = grid(a.prev, ground(a.prev)),
-      u = smooth(0, 0.73, progress);
-    const xx = lerp(bx, x, u),
-      yy = lerp(by, y, u);
-    pika(
-      xx,
-      yy,
-      a.learn ? 0.85 : 0.25,
-      xx < bx,
-      Math.round(2 * sin(PI * u)),
-      a.age < 6,
-      sin(time * 4 + a.id) > 0.98,
-    );
-    const [ax, ay] = project(a.i, ground(a.i) + 5);
-    mark(
-      'a' + a.id,
-      ax,
-      ay,
-      6 * mag,
-      'Grazer ' + a.id + ' · G' + a.g,
-      (a.learn ? 'Remembers patch ' + a.route : 'Follows local forage') +
-        (a.teacher ? ' · taught by ' + a.teacher : '') +
-        ' · stores ' +
-        a.food.toFixed(1),
-      first(s, 'sense').id,
-      a.i,
-    );
-  }
-  for (const t of w.towns) {
-    const [x, y] = grid(t.i, ground(t.i));
-    for (const b of w.towns)
-      if (
-        !s.flags.isolated &&
-        b.i < t.i &&
-        separationForArt(t.i, b.i) < 28 &&
-        (!s.flags.closed || t.i % 96 < 48 === b.i % 96 < 48)
-      ) {
-        const [xx, yy] = grid(b.i, ground(b.i));
-        line(x, y, xx, yy, '#ecce8eaa');
-        const k = (time * 0.17 + t.i * 0.09) % 1;
-        box(lerp(x, xx, k), lerp(y, yy, k), 2, 2, milk);
-      }
-  }
-  for (const t of w.towns) {
-    const [x, y] = grid(t.i, ground(t.i));
-    house(x, y, Math.round(t.families * 1.23), t.i, time);
-    if (t.tools > 3) house(x + 10, y + 4, 2, t.i + 2, time);
-    if (t.tools > 6) house(x - 9, y + 5, 6, t.i + 7, time);
-    anchor(
-      't' + t.i,
-      t.i,
-      10,
-      'Settlement ' + t.i,
-      t.families +
-        ' families · founder ' +
-        t.founder +
-        ' · ' +
-        t.contact +
-        ' trade links' +
-        (t.practice ? ' · flood gauge' : ''),
-      first(s, 'village').id,
-      ground(t.i) + 6,
-    );
-  }
-  pen.globalAlpha = dark;
-  pen.fillStyle = '#061028';
-  pen.beginPath();
-  pen.moveTo(-48, -121);
-  pen.lineTo(238, 23);
-  pen.lineTo(48, 129);
-  pen.lineTo(-238, -14);
-  pen.closePath();
-  pen.fill();
-  pen.globalAlpha = 1;
-  if (w.power > 0)
-    for (const t of w.towns) {
-      const [x, y] = grid(t.i, ground(t.i) + 3);
-      glow(x, y, 12 + t.families, gold, 0.56);
-      for (let k = 0; k < t.families; k++)
-        box(x + (R(t.i, k) * 14 - 7), y - R(t.i, k, 46) * 10, 1, 2, milk);
-    }
-  if (w.device) {
-    const d = w.device,
-      [x, y] = grid(d.source, ground(d.source) + 13);
-    const center = [0, -61];
-    if (d.online) {
-      for (const t of w.towns.filter((t) => t.practice)) {
-        const [a, b] = grid(t.i, ground(t.i) + 8);
-        line(a, b, ...center, '#81ebcfac');
-        const k = (time * 0.43 + t.i * 0.045) % 1;
-        box(lerp(a, 0, k), lerp(b, -61, k), 2, 2, '#b5ffda');
-      }
-      line(x, y, ...center, '#ffcf83');
-      for (let j = 0; j < 4; j++) {
-        const a = (j * PI) / 2 + time * 0.27,
-          r = 17 + 36 * Math.abs(d.weights[j]);
-        const cx = cos(a) * r,
-          cy = -61 + sin(a) * r * 0.6;
-        orbit(cx, cy, 10, 6, a, 0, '#88f1cb');
-        line(0, -61, cx, cy, '#ffda7e90');
-        sunstar(cx, cy, 2, sea);
-      }
-      glow(0, -61, 31, gold, 0.68);
-      sunstar(0, -61, 4);
-    }
-    mark(
-      'device',
-      0,
-      (-61 - shift) * mag,
-      22,
-      'Forecast archive',
-      d.n +
-        ' predictions · mean error ' +
-        (d.error / d.n).toFixed(3) +
-        ' vs ' +
-        (d.naive / d.n).toFixed(3) +
-        ' repeating the last tide · ' +
-        d.repairs +
-        ' autonomous repairs · gauge from family ' +
-        d.calibration +
-        ' · projected health ' +
-        Math.round(d.deferred * 100) +
-        '% waiting / ' +
-        Math.round(d.serviced * 100) +
-        '% after service',
-      first(s, 'machine').id,
-    );
-  }
-  if (w.ash > 0.12)
-    for (let k = 0; k < w.ash * 760; k++)
-      dot(R(k, 600) * 420 - 210, ((time * 17 + R(k, 68) * 280) % 280) - 140, '#ffb16b99');
-  pen.restore();
-  if (!filtered)
-    mark(
-      'coast',
-      0,
-      0,
-      110 * mag,
-      'The inlet',
-      w.mat.length +
-        ' occupied cells · ' +
-        Object.keys(w.sediment).length +
-        ' sediment patches · ' +
-        (s.flags.closed ? 'separated' : 'open to the tide'),
-      w.parent,
-    );
-}
-function separationForArt(a, b) {
-  const [x, y] = position(a),
-    [u, v] = position(b);
-  return Math.hypot(x - u, y - v);
-}
-function weave(s, p, time, r, lens) {
-  if (!s.nodes.length || p < 10.9) return;
-  const a = s.clouds[s.host],
-    mag = geo(40, 4.15, smooth(11.2, 12.88, p));
-  const dr = smooth(11.47, 12.85, p);
-  const place = (i) => [
-    (s.clouds[i].x - a.x * (1 - dr)) * mag,
-    (s.clouds[i].y - a.y * (1 - dr)) * mag * 0.86,
-  ];
-  const [x0, y0] = place(s.host);
-  if (r > 3 && !lens) {
-    for (let k = 0; k < 3; k++) {
-      orbit(0, 0, r * (1.25 + 0.15 * k), r * 0.39, -0.44 + k * 0.38, 0, '#ffdc8d88');
-      const q = time * 0.22 + k * 2.5;
-      const x = r * (1.25 + 0.15 * k) * cos(q),
-        y = r * 0.39 * sin(q);
-      sunstar(
-        x * cos(-0.44 + k * 0.38) - y * sin(-0.44 + k * 0.38),
-        y * cos(-0.44 + k * 0.38) + x * sin(-0.44 + k * 0.38),
-        2,
-        gold,
+// 2. LOCAL STELLAR CLUSTER
+
+function renderCluster(s, t) {
+  if (typeof document !== 'undefined') document.body.classList.remove('bright');
+  drawBackdrop(s);
+  const cx = lw * 0.5;
+  const cy = lh * 0.5;
+  const sc = Math.min(lw, lh) / 86;
+
+  // Dust lanes trace the collapsing clouds. Metal-rich shells scatter warm light.
+  for (const cl of s.clouds) {
+    const x = cx + cl.x * sc,
+      y = cy + cl.y * sc;
+    const size = ((cl.sun ? 11 : 21) * sc) / 4;
+    const tilt = Math.atan2(cl.y, cl.x);
+    for (let i = 0; i < 225; i++) {
+      const u = rand(s.seed, cl.i, i, 777);
+      const a = (TAU * (i % 3)) / 3 + u * 3.6 + t * 0.035 + rand(i, cl.i, 33) * 0.75;
+      const dx = Math.cos(a) * u * size * 1.8,
+        dy = Math.sin(a) * u * size * 0.67;
+      const hue = rand(i, cl.i, 55);
+      dot(
+        x + dx * Math.cos(tilt) - dy * Math.sin(tilt),
+        y + dx * Math.sin(tilt) + dy * Math.cos(tilt),
+        hue > 0.97
+          ? cl.metal > 0.1
+            ? MINERAL
+            : GAS
+          : hue > 0.6
+            ? cl.sun
+              ? '#593f40'
+              : '#264967'
+            : hue > 0.32
+              ? '#192d48'
+              : '#102039',
       );
     }
-    if (r > 70) return;
   }
-  const signals = filterRecord(s).signals;
-  // Every filament in the mantle is a policy that restored a circulation loop.
-  // Its endpoints stay at their physical sites as the view draws back.
-  if (!lens) {
-    for (const n of s.nodes) {
-      if (!n.renewed || !n.alive) continue;
-      const [x, y] = place(n.aidSource),
-        [u, v] = place(n.site);
-      const d = Math.hypot(u - x, v - y),
-        dx = (u - x) / d,
-        dy = (v - y) / d;
-      const pulse = (time * 0.19 + n.site * 0.37) % 1;
-      for (let i = 0; i < d; i++) {
-        const phase = i / d,
-          rise = sin(PI * phase),
-          bend = rise * (4 + sin(time * 0.45 + n.site) * 2);
-        for (const side of [-1, 1]) {
-          const a = x + i * dx - side * dy * bend,
-            b = y + i * dy + side * dx * bend;
-          dot(a, b, side > 0 ? '#ffe69cbc' : '#ffad686e');
-          if (Math.abs(phase - pulse) < 0.035) glow(a, b, 3, gold, 0.43);
+
+  for (let i = 0; i < s.clouds.length; i += 2) {
+    const a = s.clouds[i];
+    const b = s.clouds[(i + 5) % s.clouds.length];
+    if (Math.hypot(a.x - b.x, a.y - b.y) < 28) {
+      pLine(cx + a.x * sc, cy + a.y * sc, cx + b.x * sc, cy + b.y * sc, '#12263d', 3);
+    }
+  }
+
+  for (const sh of s.ejectaShells || []) {
+    pEllipse(cx + sh.x * sc, cy + sh.y * sc, sh.r * sc, sh.r * sc * 0.92, GAS, 2);
+  }
+  for (const d of s.deliveries || []) {
+    const a = s.clouds[d.from];
+    const b = s.clouds[d.to];
+    if (a && b) pLine(cx + a.x * sc, cy + a.y * sc, cx + b.x * sc, cy + b.y * sc, '#3d7478');
+  }
+  for (const f of s.flights || []) {
+    const a = s.clouds[f.from];
+    const b = s.clouds[f.to];
+    if (!a || !b) continue;
+    const u = clamp((s.year - f.depart) / Math.max(1, f.due - f.depart));
+    const px = lerp(cx + a.x * sc, cx + b.x * sc, u);
+    const py = lerp(cy + a.y * sc, cy + b.y * sc, u);
+    pLine(cx + a.x * sc, cy + a.y * sc, cx + b.x * sc, cy + b.y * sc, '#4b5a68', 2);
+    box(px - 1, py - 1, 3, 2, CHALK);
+  }
+
+  for (const cl of s.clouds) {
+    const x = cx + cl.x * sc;
+    const y = cy + cl.y * sc;
+    if (cl.gas > 8 && !cl.sun) pixelHalo(x, y, 8 + cl.density * 6, GAS, 0.28, cl.i + 1);
+    if (cl.cavity > 0.2) pEllipse(x, y, 6 + cl.cavity * 5, 5 + cl.cavity * 4, '#1b2c44', 3);
+    if (cl.sun?.end <= s.year) {
+      box(x - 1, y - 1, 2, 2, GHOST);
+      continue;
+    }
+    if (cl.star) starburstKnot(x, y, 4, '#d9f4ff', GAS);
+    else if (cl.sun) {
+      const ir = cl.irExcess || 0;
+      if (ir > 0.05) {
+        pixelHalo(x, y, 10 + ir * 10, MINERAL, 0.45, cl.i + 5);
+        pEllipse(x, y, 6 + ir * 3, 3, FORECAST, 2, -0.35);
+      }
+      starburstKnot(x, y, cl.systemId !== null ? 4 : 3, HOT, ir > 0.15 ? FORECAST : MINERAL);
+    } else {
+      box(x - 1, y - 1, 2, 2, cl.metal > 0.1 ? '#b89f82' : '#4a6882');
+    }
+    const label = cl.sun
+      ? 'S' + cl.i + (cl.systemId !== null ? ' · planetary system' : '')
+      : cl.star
+        ? 'Massive star · C' + cl.i
+        : 'Cloud ' + cl.i;
+    const detail = cl.sun
+      ? cl.sun.mass.toFixed(2) +
+        ' M☉ · metals ' +
+        cl.rocks.toFixed(3) +
+        (cl.collectorCoverage > 0 ? ' · collectors ' + Math.round(cl.collectorCoverage * 100) + '%' : '')
+      : 'Gas ' + Math.round(cl.gas) + ' · metals ' + cl.metal.toFixed(3);
+    addHit('cloud:' + cl.i, x, y, 11, cl.systemId !== null ? 'system' : 'cloud', label, detail, {
+      sysId: cl.systemId,
+    });
+  }
+
+  if (s.parcel && !s.parcel.resolved) {
+    const px = cx + s.parcel.x * sc;
+    const py = cy + s.parcel.y * sc;
+    const preview = previewGasCapture(s);
+    if (preview?.paths?.length === 2) {
+      pCurve(
+        preview.paths[0].points.map(([a, b]) => [cx + a * sc, cy + b * sc]),
+        CHALK,
+        0,
+      );
+      const endA = preview.paths[0].points.at(-1);
+      drawPlayerTip(cx + endA[0] * sc, cy + endA[1] * sc, true);
+      pCurve(
+        preview.paths[1].points.map(([a, b]) => [cx + a * sc, cy + b * sc]),
+        CHALK,
+        2,
+      );
+      const endB = preview.paths[1].points.at(-1);
+      drawPlayerTip(cx + endB[0] * sc, cy + endB[1] * sc, false);
+    }
+    drawOpenRing(px, py, 10, CHALK);
+    box(px - 1, py - 1, 3, 3, CHALK);
+    addHit('parcel', px, py, 14, 'parcel', 'Gas parcel', 'Shear velocity determines capture basin');
+  }
+}
+
+function renderSystem(s, t, sysId) {
+  if (typeof document !== 'undefined') document.body.classList.remove('bright');
+  drawBackdrop(s);
+  const sys = s.systems.find((x) => x.id === sysId) || s.systems[0];
+  if (!sys) {
+    renderCluster(s, t);
+    return;
+  }
+  const cx = lw * 0.48;
+  const cy = lh * 0.5;
+  const tilt = -0.34;
+  const ct = Math.cos(tilt);
+  const st = Math.sin(tilt);
+  const flat = 0.46;
+  const baseScale = Math.min(lw, lh) * 0.25;
+
+  const projectOrbit = (a, angle) => {
+    const lx = Math.cos(angle) * a * baseScale;
+    const ly = Math.sin(angle) * a * baseScale * flat;
+    return [cx + lx * ct - ly * st, cy + lx * st + ly * ct];
+  };
+
+  pixelHalo(cx, cy, baseScale * 0.72, '#8c4c34', 0.22, sys.id + 10);
+  pixelHalo(cx, cy, baseScale * 0.45, '#e8954f', 0.28, sys.id + 11);
+  for (let i = 0; i < 1650 * (1 - sys.dustClear * 0.95); i++) {
+    const r = 0.3 + rand(s.seed, sys.id, i, 601) * 1.48;
+    const ang = rand(s.seed, sys.id, i, 602) * TAU + (t * 0.015) / (r + 0.3);
+    const [dx, dy] = projectOrbit(r, ang);
+    const b = rand(s.seed, sys.id, i, 603);
+    dot(dx, dy + (b - 0.5) * 4, b > 0.86 ? HOT : b > 0.5 ? '#c49f7b' : '#58697f');
+  }
+
+  for (const pl of sys.planets) {
+    const isTarget = pl.id === 1;
+    pEllipse(cx, cy, pl.a * baseScale, pl.a * baseScale * flat, isTarget ? SHALLOWS : '#8e7c6a', 0, tilt);
+  }
+
+  const sr = sys.retired ? 2 : 12;
+  pixelHalo(cx, cy, sr * 2.1, FORECAST, 0.38, sys.id + 1);
+  for (let dy = -sr; dy <= sr; dy++) {
+    for (let dx = -sr; dx <= sr; dx++) {
+      const d = Math.hypot(dx, dy);
+      if (d <= sr) dot(cx + dx, cy + dy, d < sr * 0.72 ? HOT : '#f5d089');
+    }
+  }
+
+  const surfPalette = {
+    magma: ['#c95738', '#42201d'],
+    stripped: ['#8f8780', '#2b2829'],
+    ice: ['#d3eef5', '#345469'],
+    steam: ['#d9cba8', '#453e38'],
+    ocean: [SHALLOWS, '#0a3347'],
+    temperate: [MOSS, '#10353a'],
+    rocky: [MINERAL, '#302221'],
+  };
+  for (const pl of sys.planets) {
+    const ang = pl.phase + (t * 0.05) / Math.max(0.4, pl.period);
+    const [px, py] = projectOrbit(pl.a, ang);
+    const pr = pl.id === 1 ? 5 : 3 + (pl.id % 2);
+    const [lit, dark] = surfPalette[pl.surfaceType] || surfPalette.rocky;
+    for (let dy = -pr; dy <= pr; dy++) {
+      for (let dx = -pr; dx <= pr; dx++) {
+        if (dx * dx + dy * dy <= pr * pr) {
+          const sunLit = dx * (cx - px) + dy * (cy - py) > -pr * 1.2;
+          dot(px + dx, py + dy, sunLit ? lit : dark);
         }
       }
-      const echo = 8 + ((time * 0.15 + n.site * 0.13) % 1) * 19;
-      orbit(u, v, echo, echo, 0, 0, '#fed18c62', 0, TAU, 3);
-      glow(u, v, 34, '#f39057', 0.29);
     }
-  }
-  for (const cloud of s.clouds) {
-    if (!cloud.sun) continue;
-    const [x, y] = place(cloud.i);
-    if (Math.abs(x) > 490 || Math.abs(y) > 360) continue;
-    box(x - 1, y - 1, 2, 2, '#b4ced6');
-    const n = alive(s, cloud.i),
-      sig = signals.find((b) => b.site === cloud.i);
-    const seen = lens ? sig : n;
-    if (seen && !(cloud.i === s.host && r > 7)) {
-      const col =
-        cloud.i === s.host || (!lens && n?.renewed) ? gold : !lens && n?.water < 0.3 ? '#ff9671' : sea;
-      const radius = 3 + seen.cover * 6;
-      glow(x, y, radius * 2.6, col, 0.37);
-      for (let k = 0; k < 6; k++) {
-        const q = (k * PI) / 3 + time * 0.06 + cloud.i;
-        orbit(
-          x + cos(q) * radius * 0.62,
-          y + sin(q) * radius * 0.62,
-          radius * 0.73,
-          radius * 0.37,
-          q,
-          0,
-          col + 'd5',
-        );
-      }
-      sunstar(x, y, 2, col);
-    }
-    const detail = lens
-      ? sig
-        ? 'Emission received · family ' +
-          sig.root +
-          ' · signal age ' +
-          Math.round(s.year - sig.sent) +
-          ' years'
-        : 'No recent signal has arrived.'
-      : n
-        ? 'Family ' +
-          n.root +
-          ' · ' +
-          n.energy.toFixed(1) +
-          ' work · ' +
-          n.ore +
-          ' cargo · ' +
-          n.received +
-          ' returns · gauge family ' +
-          n.controller.calibration +
-          ' · ' +
-          n.service +
-          ' remote repairs' +
-          (n.renewed ? ' · relayed by S' + n.aidSource : '')
-        : cloud.rocks >= 0.12
-          ? 'Rocky world · no active garden'
-          : 'No rocky landing site';
-    mark(
-      'n' + cloud.i,
-      x,
-      y,
-      10,
-      'S' + cloud.i + (cloud.i === s.host ? ' · Origin' : ''),
+    const detail =
+      pl.surfaceType +
+      ' · ' +
+      Math.round(pl.temp) +
+      ' K · water ' +
+      Math.round(pl.water * 100) +
+      '% · atm ' +
+      pl.air.toFixed(2);
+    addHit(
+      'planet:' + sys.id + ':' + pl.id,
+      px,
+      py,
+      14,
+      pl.worldId !== null ? 'world' : 'planet',
+      pl.name,
       detail,
-      lens ? null : n?.renewAnchor || n?.restoration || n?.anchor,
+      {
+        sysId: sys.id,
+        worldId: pl.worldId,
+        planetId: pl.id,
+      },
     );
   }
-  if (!lens) {
-    for (const q of s.deliveries) {
-      line(...place(q.from), ...place(q.to), '#68dbc66e');
+
+  const scBody = sys.scattered?.[0];
+  if (scBody && !scBody.crossed) {
+    const prev = previewGrazingOrbit(s, sys.id, 0);
+    const [bx, by] = projectOrbit(scBody.apocenter, -0.35);
+    if (prev && prev.paths?.length === 2) {
+      const target = sys.planets[1];
+      const [tx, ty] = projectOrbit(target.a, 1.85);
+      const tipA = pQuad(bx, by, bx + 4, by + 56, tx - 8, ty + 16, CHALK, 0, 1);
+      drawPlayerTip(tipA[0], tipA[1], true);
+      const tipB = pQuad(bx, by, bx - 16, by + 40, tx - 22, ty + 2, CHALK, 2, 1);
+      drawPlayerTip(tipB[0], tipB[1], false);
     }
-    for (const f of [...s.flights, ...s.messages]) {
-      const [x, y] = place(f.from),
-        [u, v] = place(f.to);
-      const departure = f.depart ?? f.year;
-      const t = sat((s.year - departure) / (f.due - departure)),
-        col = f.kind ? '#9df9e3' : gold;
-      const xx = lerp(x, u, t),
-        yy = lerp(y, v, t);
-      line(x, y, u, v, col + '76');
-      glow(xx, yy, 6, col, 0.8);
-      box(xx, yy, 3, 2, milk);
-      mark(
-        'v' + f.from + '-' + f.to,
-        xx,
-        yy,
-        5,
-        f.kind ? 'Signal' : 'Carrier · family ' + f.root,
-        'S' + f.from + ' → S' + f.to + ' · ' + Math.ceil(f.due - s.year) + ' years remaining',
-        f.anchor,
-      );
-    }
-    for (const n of s.nodes.filter((n) => n.helpedBy != null)) {
-      const [x, y] = place(n.site),
-        [u, v] = place(n.helpedBy),
-        q = (time * 0.12 + n.site * 0.1) % 1;
-      line(x, y, u, v, '#ffd883a4');
-      dot(lerp(x, u, q), lerp(y, v, q), milk);
+    drawOpenRing(bx, by, 10, CHALK);
+    box(bx - 1, by - 1, 3, 3, HOT);
+    addHit(
+      'scattered:' + sys.id + ':0',
+      bx,
+      by,
+      14,
+      'scattered',
+      'Icy body',
+      'Right-click to compare grazing speeds (rₚ = u²/(2−u²))',
+      { sysId: sys.id },
+    );
+  }
+}
+
+function drawConifer(x, y, h, dim) {
+  const c0 = dim ? '#0e201f' : '#14332a';
+  const c1 = dim ? '#162f2b' : CANOPY;
+  const c2 = dim ? '#204238' : '#3d704a';
+  const c3 = dim ? '#315244' : MOSS;
+  box(x - 2, y, 7, 2, dim ? '#0a1618' : '#162c25');
+  box(x - 1, y - 3, 2, 4, dim ? '#241c1a' : '#4a3529');
+  const tiers = 3;
+  for (let tier = 0; tier < tiers; tier++) {
+    const baseY = y - 2 - tier * Math.floor(h * 0.25);
+    const th = Math.floor(h * 0.45);
+    const maxW = Math.floor(h * 0.48 - tier * 1.4);
+    for (let k = 0; k <= th; k++) {
+      const w = Math.max(0, Math.round(maxW * (1 - k / th)));
+      const rowY = baseY - k;
+      if (w === 0) {
+        dot(x, rowY, c3);
+        continue;
+      }
+      box(x - w, rowY, w * 2 + 1, 1, c0);
+      box(x - w, rowY, w + 1, 1, c2);
+      if (w > 1) box(x - w, rowY, Math.ceil(w * 0.52), 1, c3);
+      else dot(x - w, rowY, c1);
     }
   }
-  if (r < 7) orbit(x0, y0, 12, 12, 0, 0, gold);
 }
-let progress = 1;
-function resize() {
-  art.width = Math.max(300, Math.round(innerWidth / 2));
-  art.height = Math.round((innerHeight * art.width) / innerWidth);
-  halfW = art.width / 2;
-  halfH = art.height / 2;
-  unit = Math.min(halfW / 275, halfH / 224);
+
+function drawRockOutcrop(cx, cy, dim) {
+  const top = dim ? '#393a40' : '#a1896d';
+  const lit = dim ? '#4b4c52' : '#c4aa86';
+  const side = dim ? '#202229' : '#594b3e';
+  const shade = dim ? '#0d141c' : '#1a2b25';
+  box(cx - 19, cy - 8, 38, 15, shade);
+  const blocks = [
+    [-15, -4, 17, 11, 8],
+    [1, -6, 18, 13, 10],
+    [-6, 1, 17, 10, 7],
+  ];
+  for (const [dx, dy, bw, bh, elev] of blocks) {
+    box(cx + dx, cy + dy - elev, bw, elev + 4, side);
+    box(cx + dx + 1, cy + dy - elev - 2, bw - 2, bh - 2, top);
+    box(cx + dx + 2, cy + dy - elev - 2, Math.floor(bw * 0.48), 2, lit);
+  }
 }
-resize();
-window.addEventListener('resize', resize);
-function paint(s, p, t, view, phase) {
-  hits.length = 0;
-  progress = phase;
-  filtered = view.lens;
-  zoom = view.zoom;
-  pan = view.pan;
-  pen = canvas;
-  pen.setTransform(1, 0, 0, 1, 0, 0);
-  pen.imageSmoothingEnabled = false;
-  box(0, 0, art.width, art.height, '#030b1c');
-  pen.translate(halfW, halfH);
-  pen.scale(unit, unit);
-  sky(t, p);
-  pen.translate(...pan);
-  pen.scale(zoom, zoom);
-  const starPos = p < 4.45 ? spiral(t, p) : [0, 0];
-  if (p < 3.85 && p > 1.4 && !view.lens) {
-    for (const a of s.clouds) {
-      if (!a.star && !a.ash && !a.sun) continue;
-      const x = a.x * 4.7,
-        y = a.y * 3.6;
-      if (a.ash && s.year - a.ash < 32 * Myr) {
-        const age = (s.year - a.ash) / (32 * Myr);
-        orbit(x, y, age * 35 + 4, age * 35 + 4, 0, 0, '#ffa86777', 0, TAU, 2);
-        glow(x, y, 16, gold, 0.7 * (1 - age));
+
+function drawGrazer(x, y, coat, flip, dim) {
+  const base = dim ? '#52493f' : coat;
+  const hi = dim ? '#706352' : '#f2d89f';
+  const leg = dim ? '#2a241f' : '#5c3c28';
+  const d = flip ? -1 : 1;
+  box(x - 4, y + 1, 9, 1, dim ? '#0e181e' : '#1f322a');
+  box(x - 3, y - 3, 7, 3, base);
+  box(x - 2, y - 3, 5, 1, hi);
+  box(x + d * 3, y - 5, 3, 3, base);
+  box(x + d * 3, y - 6, 1, 1, base);
+  box(x + d * 5, y - 6, 1, 1, base);
+  dot(x + d * 4, y - 4, '#181414');
+  box(x - 2, y, 1, 2, leg);
+  box(x + 2, y, 1, 2, leg);
+}
+
+function drawWorkshop(x, y, hasCombined, dim) {
+  const roof = dim ? '#3a3230' : hasCombined ? '#d98a4a' : '#b86c43';
+  const wall = dim ? '#403b36' : '#e6d5b2';
+  const shade = dim ? '#211f1d' : '#7a5943';
+  box(x - 9, y + 2, 18, 3, dim ? '#0d161b' : '#1a2d28');
+  box(x - 7, y - 6, 9, 8, wall);
+  box(x + 2, y - 6, 5, 8, shade);
+  box(x - 3, y - 3, 2, 5, '#3b2c25');
+  for (let i = 0; i < 6; i++) {
+    box(x - 8 + i, y - 7 - i, 16 - i * 2, 1, i % 2 ? roof : mixHex(roof, HOT, 0.2));
+  }
+}
+
+function renderSurface(s, t, obs, worldId) {
+  if (typeof document !== 'undefined') document.body.classList.remove('bright');
+  const w = s.worlds?.[worldId] || primaryWorld(s);
+  if (!w) {
+    renderSystem(s, t, s.systems[0]?.id);
+    return;
+  }
+  if (w.extinct) {
+    globe(s, t, null, s.systems.find((q) => q.id === w.sysId).planets[w.planetId]);
+    return;
+  }
+  const m = terrain(s.seed, w.sysId);
+  const isAnimalView = obs?.mode === 'animal';
+  const dim = isAnimalView || obs.mode === 'machine';
+  const cx = lw * 0.5;
+  const cy = lh * 0.52;
+  const encounter = w.animals.find((a) => a.focal);
+  const factor = encounter ? 1.7 : w.towns.length ? 1.24 : 1;
+  const scaleX = Math.min(lw / 48, Math.max(6, lh / 42)) * factor;
+  const scaleY = scaleX * 0.66;
+  const centerGX = encounter ? 53 : 49;
+  const centerGY = encounter ? 33 : 31;
+  const growth = clamp(w.biomass / 130);
+  const project = (gx, gy) => [cx + (gx - centerGX) * scaleX, cy + (gy - centerGY) * scaleY];
+  const unproject = (sx, sy) => [centerGX + (sx - cx) / scaleX, centerGY + (sy - cy) / scaleY];
+  const phase = rand(s.seed, w.sysId, 600) * TAU;
+  const riverCenter = (gy) => 42 + Math.sin(gy * 0.13 + phase * 0.2) * 3.8 + Math.cos(gy * 0.05) * 1.6;
+
+  const step = 3;
+  for (let sy = 0; sy < lh; sy += step) {
+    for (let sx = 0; sx < lw; sx += step) {
+      const [gx, gy] = unproject(sx, sy);
+      const rc = riverCenter(gy);
+      const rDist = Math.abs(gx - rc);
+      const n = fbm(gx * 0.25, gy * 0.25, s.seed + 5);
+      const speck = rand(sx, sy, s.seed, 313);
+      const isRiver = rDist < 3.5 + (n - 0.5) * 0.9;
+      const isBank = !isRiver && rDist < 4.3;
+      const pathY = 33 + Math.sin(gx * 0.12) * 1.5;
+      const isTrail =
+        w.animals.length > 0 &&
+        !isRiver &&
+        ((Math.abs(gy - pathY) < 1.8 && Math.abs(gx - 48) < 28) || Math.abs(gx - (rc + 5.2)) < 1.45);
+
+      let col;
+      if (isRiver) {
+        const edge = rDist > 2.35;
+        const ripple = speck > 0.94 && Math.sin(t * 2.2 + gx * 0.8 + gy * 0.9) > 0.2;
+        if (dim) {
+          col = ripple ? '#2d5364' : edge ? '#1b3a4b' : '#112838';
+        } else {
+          col = ripple ? '#99e3cf' : edge ? '#288994' : n > 0.52 ? OCEAN : '#0e4c60';
+        }
+      } else if (isBank) {
+        col = dim ? '#1d2d2c' : speck > 0.6 ? '#768d57' : '#4a6b48';
+      } else if (isTrail) {
+        col = dim ? (speck > 0.6 ? '#2e3338' : '#252930') : speck > 0.68 ? '#cfb382' : '#b89c6f';
+      } else {
+        col = dim
+          ? n > 0.58
+            ? '#1c302e'
+            : '#142325'
+          : n > 0.65
+            ? '#7fa355'
+            : n > 0.36
+              ? '#567e46'
+              : '#3e663d';
+        if (!dim && speck > 0.93) col = MOSS;
       }
-      if (a.star || a.sun) sunstar(x, y, 2, a.star ? '#cbf4ff' : gold);
-      mark(
-        'c' + a.i,
+      if (!isRiver && growth < 1) {
+        const height = n + 0.05 * Math.sin(gx * 0.9 + gy * 0.4) + 0.06 * speck;
+        const wet = height < 0.4 + 0.12 * (w.tide || 0);
+        const basalt = wet
+          ? speck > 0.97
+            ? SHALLOWS
+            : height > 0.35
+              ? '#226275'
+              : '#10374b'
+          : height < 0.49
+            ? '#b88257'
+            : height < 0.55
+              ? '#8a5340'
+              : height < 0.64
+                ? '#533d40'
+                : height < 0.68
+                  ? '#947367'
+                  : '#352e39';
+        if (speck >= growth) col = basalt;
+      }
+      box(sx, sy, step, step, col);
+    }
+  }
+
+  const drawQueue = [];
+  for (const key in w.forest) {
+    const gx = key % GRID_W,
+      gy = Math.floor(key / GRID_W);
+    const [x, y] = project(gx, gy);
+    if (
+      x < -15 ||
+      x > lw + 15 ||
+      y < -12 ||
+      y > lh + 25 ||
+      m.trail[key] ||
+      Math.hypot(gx - 53, gy - 33) < 7.5 ||
+      rand(+key, 51) > 0.54
+    )
+      continue;
+    const h = 5 + Math.floor(w.forest[key] * 14);
+    drawQueue.push({ sortY: y, draw: () => drawConifer(x, y, h, dim) });
+  }
+  // Map the actual dividing cells. Older strata remain visible along the banks.
+  if (!w.animals.length) {
+    const [vx, vy] = project(43, 31);
+    for (let j = 0; j < 5; j++) {
+      const x = vx + j * 5,
+        y = vy + Math.sin(j) * 6;
+      box(x - 3, y - 5, 7, 8, '#302730');
+      box(x - 2, y - 6, 5, 2, MINERAL);
+      dot(x, y - 6, HOT);
+      for (let k = 0; k < 6; k++) dot(x + Math.sin(t + j + k) * 2, y - 8 - ((k * 5 + t * 6) % 30), GAS);
+    }
+    addHit(
+      'vent',
+      vx,
+      vy,
+      24,
+      'vent',
+      'Mineral pools',
+      w.mat.length + ' cells · ' + w.collectives.length + ' colonies',
+      { worldId: w.sysId },
+    );
+    if (!w.mat.length) drawOpenRing(vx + 8, vy, 19);
+    for (const c of w.mat) {
+      const [x, y] = project(c.i % GRID_W, Math.floor(c.i / GRID_W));
+      const color = c.coop ? '#badd74' : c.g % 2 ? '#53cead' : '#4aae92';
+      box(x - 3, y, 6, 4, '#143935');
+      box(x - 3, y - 2, 6, 4, color);
+      box(x - 2, y - 3, 3, 1, '#fffac2');
+      dot(x + 1, y, c.coop ? HOT : CANOPY);
+      addHit(
+        'cell:' + c.id,
         x,
         y,
-        8,
-        'Cloud ' + a.i,
-        a.metal.toFixed(3) + ' solar masses of enriched material',
-        a.source?.event || first(s, 'ignite')?.id,
+        5,
+        'cell',
+        'Lineage ' + c.root,
+        'Generation ' + c.g + ' · ' + (c.coop ? 'shares nutrients' : 'feeds alone'),
+        { worldId: w.sysId },
       );
     }
+    if (w.oxygen > 0.08)
+      for (let i = 0; i < 55; i++) {
+        const y = (i * 17 + t * -0.8 + lh) % lh;
+        const [x] = project(riverCenter(unproject(0, y)[1]) + Math.sin(i * 7) * 2.8, 0);
+        dot(x, y, SHALLOWS);
+      }
   }
-  if (p < 3.5 && !view.lens)
-    mark(
-      'sky',
-      0,
-      0,
-      245,
-      'Background radiation',
-      s.cosmos.Tcmb.toPrecision(3) + ' K · ' + s.bursts + ' stellar deaths',
-      1,
+
+  for (const f of w.fossils.slice(0, 10)) {
+    const [gx, gy] = [f.i % GRID_W, Math.floor(f.i / GRID_W)];
+    const [px, py] = project(gx, gy);
+    box(px - 2, py, 4, 1, dim ? '#4d463c' : '#d99e57');
+  }
+
+  const [rx, ry] = project(m.outcrop.x, m.outcrop.y);
+  if (!w.flags?.clearSightline)
+    drawQueue.push({
+      sortY: ry + 4,
+      draw: () => drawRockOutcrop(rx, ry + (w.flags?.clearSightline ? 7 : 0), dim),
+    });
+
+  if (encounter)
+    addHit(
+      'rock',
+      rx,
+      ry - 6,
+      14,
+      'rock',
+      'Outcrop',
+      w.flags?.clearSightline ? 'Clear sightline' : 'Blocks the trail',
+      { worldId: w.sysId },
     );
-  const earthPos = p >= 3.23 && p < 5.28 ? solar(t, p, starPos) : [0, 0];
-  const r =
-    geo(0.01, 3.4, smooth(3.89, 4.37, p)) *
-    geo(1, 34, smooth(4.42, 5.34, p)) *
-    geo(1, 7.7, smooth(5.41, 5.97, p) * (1 - smooth(10.6, 11.14, p))) *
-    geo(1, 0.001, smooth(11.32, 12.07, p));
-  if (p > 3.8 && p < 12.14) {
-    drawEarth(earthPos[0], earthPos[1], r, p, t, s);
-    if (r < 250 && p < 11.5 && !view.lens)
-      mark(
-        'globe',
-        ...earthPos,
-        Math.max(r, 14),
-        s.nodes.length ? 'The home world' : 'The forming world',
-        s.world
-          ? Math.round(s.world.temp) + ' K · ' + Math.round(s.world.water * 100) + ' water units'
-          : 'Minerals gathering from cloud ' + s.host,
-        first(s, 'disk')?.id,
-      );
-    if (r > 270) {
-      pen.globalAlpha = smooth(270, 675, r);
-      const grad = pen.createRadialGradient(-62, -44, 55, 0, 0, 490);
-      grad.addColorStop(0, '#58b8aa');
-      grad.addColorStop(0.56, '#236981');
-      grad.addColorStop(1, '#081d39');
-      pen.fillStyle = grad;
-      pen.fillRect(-1700, -1500, 3400, 3000);
-      for (let j = 0; j < 950; j++)
-        box(
-          R(j, 372) * 1120 - 560 + sin(j + t * 0.37) * 4,
-          R(j, 128) * 700 - 350,
-          1 + (j % 5),
-          1,
-          '#adfff13a',
-        );
-      pen.globalAlpha = 1;
+  for (const town of w.towns) {
+    const [gx, gy] = [town.i % GRID_W, Math.floor(town.i / GRID_W)];
+    const [px, py] = project(gx, gy);
+    for (let i = 1; i < town.families; i++) {
+      const x = px + Math.cos(i * 2.4) * Math.sqrt(i) * 14,
+        y = py + Math.sin(i * 2.4) * Math.sqrt(i) * 10;
+      pLine(px, py, x, y, '#a08763');
+      drawQueue.push({
+        sortY: y,
+        draw: () => {
+          box(x - 4, y - 6, 9, 6, '#ad7251');
+          box(x - 5, y - 8, 11, 3, '#613940');
+          box(x - 3, y - 10, 7, 2, '#cb855a');
+          box(x, y - 4, 2, 3, w.power > 1 ? HOT : '#502f38');
+          if (w.power > 1 && i % 2)
+            for (let p = 0; p < 5; p++)
+              box(x + 4 + Math.sin(p + t), y - 11 - ((t * 4 + p * 3) % 14), 2, 2, '#9caa9b');
+        },
+      });
     }
-    surface(s, t, p);
+    drawQueue.push({ sortY: py + 4, draw: () => drawWorkshop(px, py, town.combinedApparatus, dim) });
+    addHit(
+      'town:' + town.id,
+      px,
+      py,
+      14,
+      'town',
+      town.name,
+      'Families ' +
+        town.families +
+        ' · procedures ' +
+        town.procedures.join('/') +
+        (town.combinedApparatus ? ' · combined P+V tested' : ''),
+      { worldId: w.sysId },
+    );
   }
-  weave(s, p, t, r, view.lens);
-  const target = hits.find((h) => h.id === view.focus);
-  if (target) {
-    const rr = Math.min(21, target.r + 4);
-    orbit(target.x, target.y, rr, rr, 0, t * 0.06, '#fff5c1', 0, TAU, 2);
+  for (const tr of w.travelers) {
+    const [px, py] = project(tr.x, tr.y);
+    drawQueue.push({
+      sortY: py + 3,
+      draw: () => {
+        box(px - 1, py - 4, 3, 5, dim ? '#5a5c61' : CHALK);
+        dot(px, py - 5, FORECAST);
+      },
+    });
+    addHit(
+      'traveler:' + tr.id,
+      px,
+      py - 2,
+      10,
+      'traveler',
+      'Route specialist',
+      'Knows ' + (tr.known.join(', ') || 'nothing yet') + ' · period ' + tr.period,
+      { worldId: w.sysId },
+    );
   }
-  pen.setTransform(1, 0, 0, 1, 0, 0);
-  return target;
+
+  for (const a of w.animals) {
+    const [px, py] = project(a.x, a.y);
+    if (isAnimalView && a.id !== obs.animalId && !obs.visibleAnimals.some((v) => v.id === a.id)) continue;
+    drawQueue.push({
+      sortY: py + 2,
+      draw: () =>
+        drawGrazer(px, py, a.focal ? '#e8bd73' : a.policy === 2 ? '#d9a45f' : '#b86c43', a.x < 46, false),
+    });
+    addHit(
+      'animal:' + w.sysId + ':' + a.id,
+      px,
+      py - 2,
+      a.focal ? 15 : 9,
+      'animal',
+      a.focal ? 'Grazer ' + a.id + ' (planner)' : 'Grazer ' + a.id,
+      ['Reactive', 'Stateful', 'Model-based planner'][a.policy] +
+        ' · food ' +
+        a.food.toFixed(1) +
+        (a.forecast?.evidenceAgeSec != null ? ' · last threat ' + a.forecast.evidenceAgeSec + ' s ago' : ''),
+      { worldId: w.sysId, animalId: a.id },
+    );
+  }
+  for (const pr of w.predators) {
+    const visibleToAnimal = !isAnimalView || obs.visiblePredators.some((v) => v.id === pr.id);
+    if (!visibleToAnimal) continue;
+    const [px, py] = project(pr.x, pr.y);
+    drawQueue.push({
+      sortY: py + 2,
+      draw: () => drawGrazer(px, py, '#b84c3a', true, false),
+    });
+    addHit(
+      'predator:' + pr.id,
+      px,
+      py - 2,
+      10,
+      'predator',
+      'Predator',
+      pr.present ? 'Watching the trail' : 'Moved away behind trees',
+      { worldId: w.sysId },
+    );
+  }
+
+  for (const d of w.machines) {
+    const [px, py] = project(d.x, d.y);
+    drawQueue.push({
+      sortY: py + 4,
+      draw: () => {
+        box(px - 6, py - 8, 12, 9, '#2b3947');
+        box(px - 5, py - 7, 10, 7, '#4d6575');
+        box(px - 1, py - 11, 2, 4, d.online ? SHALLOWS : '#6b757d');
+        if (d.online) dot(px - 2, py - 4, FORECAST);
+      },
+    });
+    addHit(
+      'machine:' + w.sysId + ':' + d.id,
+      px,
+      py - 4,
+      14,
+      'machine',
+      d.name,
+      d.n +
+        ' forecasts · error ' +
+        (d.error / Math.max(1, d.n)).toFixed(3) +
+        ' vs naive ' +
+        (d.naive / Math.max(1, d.n)).toFixed(3) +
+        ' · repairs ' +
+        d.repairs,
+      { worldId: w.sysId, machineId: d.id },
+    );
+  }
+
+  drawQueue.sort((a, b) => a.sortY - b.sortY);
+  for (const item of drawQueue) item.draw();
+
+  if (isAnimalView) {
+    const [ax, ay] = project(obs.x, obs.y);
+    pixelHalo(ax, ay, 56, '#9fc29b', 0.16, 44);
+    for (const mem of obs.remembered) {
+      const [mx, my] = project(mem.x, mem.y);
+      pEllipse(mx, my, 16, 7, '#d98c72', 3);
+      pEllipse(mx, my, 11, 5, GHOST, 2);
+      pEllipse(mx, my, 6, 3, '#e89d80', 2);
+      if (Math.sin(t * 2.5) > -0.2) dot(mx, my, '#ffd1b8');
+      addHit(
+        'memory:' + mem.kind,
+        mx,
+        my,
+        16,
+        'memory',
+        'Remembered threat',
+        'Last detected ' + mem.ageSec + ' s ago (unseen since)',
+        { worldId: w.sysId },
+      );
+    }
+  }
+
+  if (dim) {
+    const [x, y] = project(obs.x, obs.y);
+    const radius = scaleX * obs.senseRange;
+    const grad = pen.createRadialGradient(x, y, radius * 0.4, x, y, radius * 1.28);
+    grad.addColorStop(0, '#060c1800');
+    grad.addColorStop(1, '#060c18ee');
+    pen.fillStyle = grad;
+    pen.fillRect(0, 0, lw, lh);
+    hits = hits.filter((h) => Math.hypot(h.x - x, h.y - y) < radius);
+  }
+  const focal = encounter;
+  if (focal?.forecast && (!dim || obs.animalId === focal.id)) {
+    const fc = focal.forecast;
+    const [fx, fy] = project(focal.x, focal.y);
+    drawOpenRing(fx, fy - 2, 15, CHALK);
+    for (const [k, path] of [
+      ['direct', fc.pathA],
+      ['cover', fc.pathB],
+    ]) {
+      const points = path.map((p) => project(...p));
+      const chosen = fc.chosen === k;
+      if (focal.journey && !chosen) continue;
+      const cut = focal.journey?.index || 0;
+      pCurve([[fx, fy], ...points.slice(cut)], chosen ? FORECAST : '#ca9364', chosen ? 0 : 3);
+      const [xx, yy] = points.at(-1);
+      box(xx - 2, yy - 2, 4, 4, FORECAST);
+    }
+  }
+  for (const d of w.machines) {
+    if (!d.forecast) continue;
+    const [fx, fy] = project(d.x + 1, d.y - 1);
+    drawAgentForecast(
+      fx,
+      fy,
+      fx + 22,
+      fy - 14,
+      fx + 44,
+      fy - 6,
+      fx + 20,
+      fy + 10,
+      fx + 42,
+      fy + 14,
+      t + 1,
+      d.forecast.chosen === 'service',
+    );
+  }
 }
-function pick(x, y) {
-  const u = (((x / innerWidth) * art.width - halfW) / unit - pan[0]) / zoom;
-  const v = (((y / innerHeight) * art.height - halfH) / unit - pan[1]) / zoom;
-  return hits
-    .map((h) => ({ ...h, d: Math.hypot(h.x - u, h.y - v) }))
-    .filter((h) => h.d < Math.max(6 / zoom, h.r))
-    .sort((a, b) => a.d + Math.min(a.r, 120) * 0.5 - b.d - Math.min(b.r, 120) * 0.5)[0];
+
+function renderOrbital(s, t, worldId) {
+  if (typeof document !== 'undefined') document.body.classList.remove('bright');
+  drawBackdrop(s);
+  const w = s.worlds?.[worldId] || primaryWorld(s);
+  const cx = lw * 0.5;
+  const planetR = lh * 0.88;
+  const planetCy = lh * 1.35;
+
+  for (let y = Math.floor(lh * 0.42); y < lh; y++) {
+    for (let x = 0; x < lw; x++) {
+      const dx = x - cx;
+      const dy = y - planetCy;
+      const d = Math.hypot(dx, dy);
+      if (d <= planetR) {
+        const rim = d > planetR - 2.2;
+        if (rim && Math.abs(dx) < 58) {
+          dot(x, y, '#85e8d8');
+          continue;
+        }
+        const n = fbm(x * 0.022, y * 0.032, s.seed + 91);
+        const shore = n > 0.55 && n < 0.62;
+        const land = n >= 0.55;
+        const lit = rand(x, y, s.seed, 99);
+        if (shore && lit > 0.86) dot(x, y, '#ffd485');
+        else if (land && lit > 0.94) dot(x, y, '#c9a667');
+        else if (land) dot(x, y, '#173842');
+        else {
+          const depth = clamp((planetR - d) / 48);
+          dot(x, y, depth < 0.25 ? '#10445e' : depth < 0.65 ? '#0b2d42' : '#081f30');
+        }
+      }
+    }
+  }
+  pEllipse(cx, planetCy, planetR + 28, planetR + 28, '#558ba6', 0);
+  pEllipse(cx, planetCy, planetR + 34, planetR + 34, '#366075', 0);
+
+  for (let i = -16; i <= 16; i++) {
+    const ang = -Math.PI / 2 + i * 0.046;
+    const mx = cx + Math.cos(ang) * (planetR + 30);
+    const my = planetCy + Math.sin(ang) * (planetR + 30);
+    if (mx < -10 || mx > lw + 10) continue;
+    box(mx - 2, my - 1, 5, 3, '#3c617d');
+    dot(mx - 1, my - 1, '#99c4d6');
+    dot(mx + 1, my, FORECAST);
+  }
+
+  const stX = cx - 18;
+  const stY = planetCy - planetR - 30;
+  pixelHalo(stX, stY, 26, MINERAL, 0.26, 9);
+  box(stX - 18, stY - 4, 36, 9, '#2e4e6e');
+  box(stX - 12, stY - 12, 2, 24, HOT);
+  box(stX + 10, stY - 12, 2, 24, HOT);
+  box(stX - 4, stY - 15, 2, 30, HOT);
+  box(stX + 3, stY - 15, 2, 30, HOT);
+  box(stX - 8, stY - 4, 16, 8, '#5c7c99');
+  drawOpenRing(stX, stY, 22, CHALK);
+  drawAgentForecast(
+    stX,
+    stY,
+    stX + 18,
+    stY - 16,
+    stX + 34,
+    stY - 8,
+    stX + 14,
+    stY + 4,
+    stX + 30,
+    stY + 14,
+    t,
+    true,
+  );
+
+  const m0 = w?.minds?.[0],
+    m1 = w?.minds?.[1];
+  addHit(
+    'station:' + w.sysId,
+    stX,
+    stY,
+    24,
+    'station',
+    'Orbital station',
+    m0?.forecast?.chosen || 'Charging · ' + Math.floor(w.stations[0]?.energy || 0) + ' of 30',
+    { worldId: w.sysId },
+  );
+  if (!m1) {
+    const energy = w.stations[0]?.energy || 0;
+    for (let i = 0; i < 30; i++) box(stX - 30 + i * 2, stY + 30, 1, 2, i < energy ? FORECAST : '#455262');
+    return;
+  }
+  const cpX = cx + 22 + Math.min(lw * 0.28, 110) * clamp((s.year - m1.born) / 480);
+  const cpY = lh * 0.3;
+  pQuad(stX + 12, stY - 12, stX + 60, cpY - 18, cpX, cpY, CHALK, 2, 1);
+  starburstKnot(cpX, cpY, 4, HOT, FORECAST);
+  drawOpenRing(cpX, cpY, 15, CHALK);
+  drawAgentForecast(
+    cpX,
+    cpY,
+    cpX + 18,
+    cpY - 16,
+    cpX + 36,
+    cpY - 8,
+    cpX + 20,
+    cpY + 6,
+    cpX + 34,
+    cpY + 18,
+    t + 1.4,
+    false,
+  );
+
+  addHit(
+    'mind:' + (w?.sysId ?? 0) + ':M1',
+    cpX,
+    cpY,
+    18,
+    'mind',
+    'Outbound Copy (M1)',
+    m1
+      ? 'Last shared state ' +
+          Math.round(s.year - m1.lastSharedYear) +
+          ' yr ago · ' +
+          m1.loadout +
+          ' · ' +
+          m1.forecast.chosen
+      : 'Divergent spacecraft',
+    { worldId: w?.sysId ?? 0 },
+  );
 }
-module.exports = { paint, framing, pick };
+
+// UNIFORM SQUARE-PIXEL RESIZE (fixes portrait 390x844 squishing!)
+
+function resize() {
+  if (!stage) return;
+  const pxScale = window.innerWidth < 500 ? 1.5 : 2;
+  lw = Math.max(240, Math.round(window.innerWidth / pxScale));
+  lh = Math.max(240, Math.round(window.innerHeight / pxScale));
+  stage.width = lw;
+  stage.height = lh;
+}
+
+function init(canvasEl) {
+  stage = canvasEl;
+  ctx = stage.getContext('2d');
+  pen = ctx;
+  resize();
+  window.addEventListener('resize', resize);
+}
+
+// Visible stellar associations. The same coordinates drive the aggregate field,
+// the resolved disk, ship positions and the selected settlement's ancestry.
+function galaxy(s, t, r, selection, small = null) {
+  const sky = disk(s.seed, r.id);
+  const cx = small?.[0] ?? lw / 2,
+    cy = small?.[1] ?? lh * 0.48;
+  const scale = (small ? 27 : Math.min(lw * 0.44, lh * 0.61)) / 47000;
+  const point = (b) => [cx + (b.x * 0.96 + b.y * 0.26) * scale, cy + (b.y * 0.53 - b.x * 0.24) * scale];
+  const ports = new Map(r.settlers?.map((p) => [p.i, p]) || []);
+  const path = ancestry(r, selection);
+  if (!small) drawBackdrop(s);
+  if (!small) {
+    for (let i = 0; i < 18500; i++) {
+      const u = rand(i, s.seed, r.id, 1) ** 0.69;
+      const a = ((i % 3) * TAU) / 3 + 4 * u + (rand(i, r.id, 13) - 0.5) * (1.4 - u * 0.5);
+      const d = u * 47000;
+      const [x, y] = point({ x: Math.cos(a) * d, y: Math.sin(a) * d });
+      const c = rand(i, r.id, 11);
+      dot(x, y, c > 0.987 ? GAS : c > 0.9 ? '#436480' : c > 0.55 ? '#223953' : '#122238');
+    }
+  }
+  for (const b of sky) {
+    if (b.born > s.year && b.i) continue;
+    const [x, y] = point(b);
+    const port = ports.get(b.i);
+    const active = port && !port.lost && port.arrival <= s.year;
+    const spent = b.i ? s.year > b.end : r.homeEnd && s.year > r.homeEnd;
+    const color = spent
+      ? '#47556a'
+      : active
+        ? FORECAST
+        : b.m < 0.65
+          ? '#a27063'
+          : b.m < 1.1
+            ? HOT
+            : '#acd8ff';
+    if (small) {
+      dot(x, y, color);
+      continue;
+    }
+    if (!spent) pixelHalo(x, y, active ? 11 : 6, active ? MINERAL : GAS, 0.36, b.i);
+    if (active) {
+      pEllipse(x, y, 5, 2, FORECAST, 2, -0.3);
+      starburstKnot(x, y, 4, HOT, color);
+    } else if (spent) {
+      pLine(x - 1, y - 1, x + 1, y + 1, color);
+      pLine(x - 1, y + 1, x + 1, y - 1, color);
+    } else starburstKnot(x, y, Math.max(2, b.m * 3), color, '#4d6a82');
+    const label = active ? 'Settlement' : spent ? 'Remnant' : port ? 'Ship approaching' : 'Star group';
+    addHit(
+      'site:' + r.id + ':' + b.i,
+      x,
+      y,
+      6,
+      'site',
+      label + ' ' + b.i,
+      active ? 'Generation ' + port.generation : '',
+      { site: b.i, regionId: r.id },
+    );
+  }
+  if (small) return;
+  for (const p of ports.values()) {
+    if (p.parent == null) continue;
+    const [ax, ay] = point(sky[p.parent]),
+      [bx, by] = point(sky[p.i]);
+    const followed = path.includes(p);
+    if (p.arrival > s.year || followed) {
+      const f = clamp((s.year - p.launched) / (p.arrival - p.launched));
+      pLine(ax, ay, bx, by, followed ? CHALK : '#778d98', followed ? 0 : 3);
+      if (f < 1) box(lerp(ax, bx, f) - 1, lerp(ay, by, f) - 1, 3, 3, HOT);
+    }
+  }
+  const [x, y] = point(sky[selection ?? 0]);
+  drawOpenRing(x, y, selection == null ? 11 : 15);
+  if (path.length) {
+    const p = path[0],
+      plan = p.plan;
+    if (plan && plan.second != null) {
+      for (const i of [plan.best, plan.second]) {
+        const [tx, ty] = point(sky[i]);
+        pQuad(x, y, (x + tx) * 0.5, (y + ty) * 0.5 - 12, tx, ty, FORECAST, i === plan.best ? 0 : 3);
+      }
+    }
+  }
+  if (r.sourceWorld != null) {
+    const [ox, oy] = point(sky[0]);
+    drawOpenRing(ox, oy, 8, GAS);
+  }
+}
+
+// Sample a rotating globe in sphere coordinates, with a terminator and
+// atmospheric rim. Latitude, cooling, ice, water and inhabited area are separate.
+function globe(s, t, w, planet) {
+  drawBackdrop(s);
+  const cx = lw * 0.5,
+    cy = lh * 0.47,
+    r = Math.min(lw, lh) * 0.342;
+  const seed = s.seed + planet.id * 193 + (w?.sysId || 0) * 961;
+  const hot = clamp((planet.temp - 360) / 320);
+  const wet = clamp(planet.water, 0, 0.92);
+  const life = clamp((w?.biomass || 0) / 650);
+  const clouds = clamp(planet.air * 0.24);
+  const cities = w?.population || 0;
+  const spin = t * 0.035;
+  const sc = Math.max(1, Math.round(r / 90));
+  for (let dy = -r; dy <= r; dy += sc) {
+    const v = dy / r;
+    const span = r * Math.sqrt(Math.max(0, 1 - v * v));
+    for (let dx = -span; dx <= span; dx += sc) {
+      const u = dx / r,
+        z = Math.sqrt(Math.max(0, 1 - u * u - v * v));
+      const d = u * 0.92 + v * 0.25;
+      const lat = Math.asin(clamp(v * 0.96 - u * 0.25, -1, 1));
+      const lon = Math.atan2(d, z) + spin;
+      const sun = -0.78 * u - 0.46 * v + 0.42 * z;
+      const x = lon * 3.3,
+        y = lat * 4;
+      const n = fbm(x + 3, y + 2, seed);
+      const ice = Math.abs(lat) > 1.49 - clamp(planet.ice) * 1.5;
+      const ocean = n < 0.34 + 0.31 * wet && planet.water > 0.1;
+      const cloud = fbm(x * 1.8 + t * 0.08, y * 3 + Math.sin(x), seed + 99) > 0.78 - clouds * 0.55;
+      const forest = n < 0.54 + life * 0.13 && life > 0.02;
+      let c = ice
+        ? '#c0dfdc'
+        : hot > 0.2
+          ? n > 0.57
+            ? '#f5a250'
+            : n > 0.43
+              ? '#c44d28'
+              : '#582838'
+          : ocean
+            ? n > 0.48
+              ? '#248992'
+              : '#155479'
+            : forest
+              ? '#68984e'
+              : n > 0.63
+                ? '#8d5946'
+                : '#d4aa6e';
+      if (cloud && !ice && planet.air > 0.16) c = hot > 0.2 ? '#cc9577' : '#d2dfcc';
+      if (sun < 0.12) c = sun < -0.08 ? '#101c34' : mixHex('#0f2841', c, clamp(0.24 + sun * 3));
+      if (z < 0.18 && sun > 0.02) c = planet.temp > 460 ? '#fac583' : '#98e5ed';
+      if (!ocean && sun < 0.02 && cities && rand(Math.floor(x * 9), Math.floor(y * 10), seed) > 0.955)
+        c = FORECAST;
+      box(cx + dx, cy + dy, sc, sc, c);
+    }
+  }
+  pEllipse(cx, cy, r + 3, r + 3, planet.temp > 460 ? '#a45236' : '#386782', 2);
+  if (w) {
+    const x = cx - r * 0.38,
+      y = cy - r * 0.15;
+    drawOpenRing(x, y, 12);
+    addHit('world:' + w.sysId, x, y, r * 0.7, 'world', planet.name, Math.round(planet.temp) + ' K', {
+      worldId: w.sysId,
+      sysId: w.sysId,
+    });
+  }
+}
+
+function autoScale(s) {
+  const w = primaryWorld(s);
+  if (s.systems.length && s.systems.every((sys) => sys.retired) && !s.nodes.length) return { mode: 'cosmic' };
+  if (s.regions[7].bornAt && s.year - s.regions[7].bornAt > 8e9) return { mode: 'cosmic' };
+  if (s.regions[7].bornAt && s.deliveries.length && s.year - s.regions[7].bornAt > 2e7)
+    return { mode: 'galaxy', regionId: 7 };
+  if (s.nodes.length && s.tick - firstEvent(s, 'copy').tick > 6) return { mode: 'cluster' };
+  if (w?.stations.length) return { mode: 'orbital', worldId: w.sysId };
+  if (w && firstEvent(s, 'ocean', w.sysId) && !w.extinct && (!firstEvent(s, 'ice', w.sysId) || w.mat.length))
+    return { mode: 'surface', worldId: w.sysId };
+  if (w && s.tick - w.startTick >= 3) return { mode: 'globe', worldId: w.sysId };
+  if (s.systems.length) return { mode: 'system', sysId: w?.sysId ?? s.systems[0].id };
+  if (s.host !== null || s.bursts || s.year > 40e6) return { mode: 'cluster' };
+  return { mode: 'cosmic' };
+}
+const levels = { cosmic: 0, galaxy: 1, cluster: 2, system: 3, orbital: 4, globe: 5, surface: 6 };
+let previous, flight;
+const layer = () => document.createElement('canvas');
+let far, near;
+function paint(s, t, cameraMode, observerRef, preview, other = null) {
+  if (!ctx || !s) return;
+  const view = cameraMode || autoScale(s),
+    mode = view.mode;
+  const w = s.worlds[view.worldId] || primaryWorld(s);
+  const obs = observeFrom(s, observerRef);
+  function frame(v, context) {
+    pen = context;
+    hits = [];
+    pen.imageSmoothingEnabled = false;
+    if (v.mode === 'cosmic') renderCosmic(s, t, obs, preview);
+    else if (v.mode === 'galaxy') galaxy(s, t, s.regions[v.regionId ?? 7], v.site);
+    else if (v.mode === 'globe' && s.systems.length) {
+      const sys = s.systems.find((q) => q.id === (v.sysId ?? v.worldId)) || s.systems[0];
+      const pl = sys.planets[v.planetId ?? 1];
+      globe(s, t, s.worlds[pl.worldId], pl);
+    } else if (v.mode === 'cluster') renderCluster(s, t);
+    else if (v.mode === 'system') renderSystem(s, t, v.sysId ?? w?.sysId);
+    else if (v.mode === 'surface') renderSurface(s, t, obs, v.worldId ?? w?.sysId);
+    else if (v.mode === 'orbital' && w?.stations.length) renderOrbital(s, t, v.worldId ?? w.sysId);
+    else renderCosmic(s, t, obs, preview);
+    if (other && !observerRef && v.mode === 'surface') {
+      const alt = other.worlds[w?.sysId];
+      for (const h of hits.filter((h) => h.kind === 'animal')) {
+        const a = w.animals.find((a) => a.id === h.animalId);
+        const b = alt?.animals.find((b) => b.id === a.id);
+        if (!a.focal || !b) continue;
+        const sc = Math.min(lw / 48, Math.max(6, lh / 42)) * 1.7;
+        const x = h.x + (b.x - a.x) * sc,
+          y = h.y + (b.y - a.y) * sc * 0.66;
+        if (Math.hypot(x - h.x, y - h.y) > 1) {
+          pLine(h.x, h.y, x, y, CHALK, 3);
+          drawGrazer(x, y, GHOST, false, true);
+        }
+        if (b.forecast && b.forecast.chosen !== a.forecast?.chosen) {
+          const pts = b.forecast.chosen === 'direct' ? b.forecast.pathA : b.forecast.pathB;
+          pCurve(
+            pts.map(([x, y]) => [lw * 0.5 + (x - 53) * sc, lh * 0.52 + (y - 33) * sc * 0.66]),
+            CHALK,
+            2,
+          );
+        }
+      }
+    }
+    return hits;
+  }
+  if (previous && mode !== previous.mode && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const inward = levels[previous.mode] < levels[mode];
+    flight = { from: inward ? previous : view, to: inward ? view : previous, inward, start: t };
+  }
+  previous = view;
+  if (flight && t - flight.start < 1.65) {
+    far ??= layer();
+    near ??= layer();
+    for (const c of [far, near])
+      if (c.width !== lw || c.height !== lh) {
+        c.width = lw;
+        c.height = lh;
+      }
+    const outer = frame(flight.from, far.getContext('2d'));
+    const inner = frame(flight.to, near.getContext('2d'));
+    const id = flight.to.worldId ?? flight.to.sysId ?? w?.sysId;
+    const target = {
+      cosmic: 'region:' + (flight.to.regionId ?? 7),
+      galaxy: 'site:7:0',
+      cluster: 'cloud:' + id,
+      system: 'planet:' + id + ':1',
+    }[flight.from.mode];
+    const anchor = outer.find((h) => h.id === target) || { x: lw * 0.5, y: lh * 0.61 };
+    const f = (t - flight.start) / 1.65;
+    const q = flight.inward ? f : 1 - f,
+      u = q * q * (3 - 2 * q);
+    const x = lerp(anchor.x, lw / 2, u),
+      y = lerp(anchor.y, lh / 2, u);
+    const zoom = 1 + u * u * 7,
+      r = 5 + Math.hypot(lw, lh) * 0.56 * u ** 1.8;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(far, x - anchor.x * zoom, y - anchor.y * zoom, lw * zoom, lh * zoom);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(x, y, r, 0, TAU);
+    ctx.clip();
+    const scale = 0.1 + 0.9 * u;
+    ctx.drawImage(near, x - (lw * scale) / 2, y - (lh * scale) / 2, lw * scale, lh * scale);
+    ctx.restore();
+    pen = ctx;
+    pEllipse(x, y, r, r, GAS);
+    hits = u > 0.85 ? inner : u < 0.06 ? outer : [];
+  } else {
+    flight = null;
+    frame(view, ctx);
+  }
+  pen = ctx;
+  return { obs, mode, hits };
+}
+
+function pick(clientX, clientY) {
+  if (!stage) return null;
+  const rect = stage.getBoundingClientRect();
+  const x = ((clientX - rect.left) / rect.width) * lw;
+  const y = ((clientY - rect.top) / rect.height) * lh;
+  return (
+    hits
+      .map((h) => ({ ...h, d: Math.hypot(h.x - x, h.y - y) }))
+      .filter((h) => h.d <= Math.max(9, h.r))
+      .sort((a, b) => a.d - b.d)[0] || null
+  );
+}
+
+module.exports = { init, resize, autoScale, paint, pick };

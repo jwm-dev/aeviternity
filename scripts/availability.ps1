@@ -1,19 +1,20 @@
+param([string]$Cluster="aevum")
 # Run against the disposable lab only.
 $ErrorActionPreference = 'Stop'
-if ((kubectl config current-context) -ne 'kind-aevum') { throw 'Select kind-aevum first' }
+if ((kubectl config current-context) -ne "kind-$Cluster") { throw 'Select the requested Kind cluster first' }
 $before = (kubectl -n aeviternity get pods -l app=aeviternity -o json | ConvertFrom-Json).items
 $ready = @($before | Where-Object { $_.status.containerStatuses[0].ready -and !$_.metadata.deletionTimestamp })
 if ($ready.Count -lt 2) { throw 'Need two ready replicas' }
 $victim = $ready[0].metadata.name
 kubectl -n aeviternity get pods -l app=aeviternity
-$job = Start-Job -ArgumentList $victim -ScriptBlock {
-    param($pod)
+$job = Start-Job -ArgumentList $victim,$Cluster -ScriptBlock {
+    param($pod,$Cluster)
     Start-Sleep -Seconds 2
     [DateTime]::UtcNow.ToString("HH:mm:ss 'UTC - deleting replica'")
-    kubectl --context kind-aevum -n aeviternity delete pod $pod --wait=false
+    kubectl --context "kind-$Cluster" -n aeviternity delete pod $pod --wait=false
     if ($LASTEXITCODE) { throw 'Pod deletion failed' }
     Start-Sleep -Seconds 2
-    kubectl --context kind-aevum -n aeviternity get pods -l app=aeviternity
+    kubectl --context "kind-$Cluster" -n aeviternity get pods -l app=aeviternity
 }
 # New TCP connection per sample. Do not retry errors or pin a port-forward to a pod.
 $probe = @'
