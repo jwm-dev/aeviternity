@@ -1,66 +1,127 @@
-# Aeviternity 4
+# Aeviternity
 
-[![Verify and publish](https://github.com/jwm-dev/aeviternity/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jwm-dev/aeviternity/actions/workflows/ci.yml)
-[Container package](https://github.com/jwm-dev/aeviternity/pkgs/container/aeviternity) · [Original course submission](https://github.com/jwm-dev/aeviternity/tree/cde327fef2062e082270e9ba3c5d6ddf75e8f537) · [Submitted report](REPORT.pdf) · [Original evidence](evidence/)
+[![Verify and publish](https://github.com/jwm-dev/aeviternity/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jwm-dev/aeviternity/actions/workflows/ci.yml) · [Public image](https://github.com/jwm-dev/aeviternity/pkgs/container/aeviternity) · [Technical report](REPORT.pdf) · [Evidence](evidence/) · [Original submission](https://github.com/jwm-dev/aeviternity/tree/cde327fef2062e082270e9ba3c5d6ddf75e8f537)
 
-**What survives its makers?** Follow the metals of a dying star to a tidal inlet. There, a colony leaves a mineral band. A community can use the band to measure floods. If those measurements survive, a machine can learn from them. A living cargo can carry that inheritance to another star and send a better forecast home.
+Follow the expansion of the universe from the hot plasma to the last signals in a 50-billion-year model. A population that leaves a star can outlive it.
 
-![A settlement on the tidal inlet in the reference history](docs/inlet-v4.png)
+![The reference disk during stellar settlement](docs/disk-v5.png)
 
-## Play
+## Looking around
 
-The first visit opens at the hot origin. The two workers keep computing while you look around. Use **Live** to catch up or **Space** to hold the camera. The strand at the bottom contains observations recorded so far. Select a mark to return to it. Use the arrow keys for individual observations or Shift plus an arrow for events.
+- Click a star, planet or subject to move inward. Click empty space to step back. Click the title to see the whole field and again to resume automatic tracking. Space pauses. Arrow keys step. Shift plus an arrow moves between events. Click the timeline to revisit an observation or the caption to follow an earlier cause.
+- Right-click or hold to compare possibilities. Select a path to follow it. Both histories can continue on the workers. Click the comparison at the top to switch.
+- Seed **816** is a deliberately selected example. At observation 100, click the pale grazer. Compare its last sighting with the current position of the predator. Right-click near the rock before it commits and compare travel costs.
+- In the spiral disk, click an amber star to trace its ancestors. Click it again to follow the parent. A cross marks an exhausted stellar group. On the wider map, click an active region to see its received signals. Click that region again to inspect its disk.
+- The **?** menu offers other initial conditions and CSV export. Seed 814 has oceans with no local origin in this model. Append `?seed=814` to the offline file URL to see it.
 
-- Click a moving grazer, colony, settlement, machine or carrier. Select **Trace its history** or click the discovery title to follow causes. Click empty space to release focus.
-- Right-click or hold on the living shore and choose **Close the inlet**. Follow the second strand to compare its parent. The workers advance both histories. A comparison uses the closest earlier sample when the times differ.
-- Remove the gauge keepers before and after the first record. Try isolating a population, scrambling the tide cue or losing the records. Each comparison forks a history. **Histories** lets you return or begin a different seed.
-- In the orbital network, send physical cargo from a live garden. Each launch spends work, ore and living cover. Switch to **Finite view**, choose a star and predict whether a fresh signal will arrive. Silence has more than one possible cause.
-- Gold filaments appear where a previously repaired habitat passes its controller onward and the recipient actually uses it after another fault. Click a repaired garden and follow the chain backward. The book opens the guide and CSV export.
+## Tested release
 
-![A growing network with carriers, transmissions and relayed repairs](docs/gardens-v4.png)
+The [two-page report](REPORT.pdf) covers [commit c07127a](https://github.com/jwm-dev/aeviternity/tree/c07127ade971ca0c050acc65360868bbe0210e5f), published by [run 50728008622](https://github.com/jwm-dev/aeviternity/actions/runs/50728008622). The report and screenshots were added after testing that release. Evidence 06 records the [intentional failed gate](https://github.com/jwm-dev/aeviternity/actions/runs/50447066167) from the earlier course milestone. The other 18 terminal captures show v5. The in-cluster failure drills use the disposable lab. The 80-job study uses the separate local deployment of the same image.
 
-## Run the released image
+## Reproduce the deployment
 
-Use Docker, Kind, kubectl and PowerShell with this repository checked out at a published main commit. Create the cluster only on a new installation. The script checks the context, loads the exact GHCR commit, preserves the existing Redis Secret and claim, applies the manifests and checks the rollouts.
+The tested Windows environment used PowerShell 7.6.9, Git 2.52.0, Docker Desktop with Linux containers (Engine 29.0.1), Kind v0.30.0, Kubernetes v1.34.0, kubectl v1.34.1 and Kind's default local-path StorageClass. Put git, docker, kind and kubectl on PATH and start Docker Desktop. Use PowerShell in the repository root throughout. Internet access is needed to pull public images. No paid service or registry login is required.
 
 ```powershell
-kind create cluster --name aevum  # first installation only
-kubectl config use-context kind-aevum
-./scripts/deploy.ps1
+git clone https://github.com/jwm-dev/aeviternity.git
+Set-Location aeviternity
+docker version
+kind version
+kubectl version --client
+$cluster = 'aev-grade5'
+$env:KUBECONFIG = Join-Path $env:TEMP "$cluster.config"
+kind create cluster --name $cluster --image kindest/node:v1.34.0@sha256:7416a61b42b1662ca6ca89f02028ac133a309a2a30ba309614e8ec94d976dc5a --wait 150s
+kubectl config current-context
+kubectl get nodes
+kubectl get storageclass
+$sha = 'c07127ade971ca0c050acc65360868bbe0210e5f'  # image tested in REPORT.pdf
+docker pull "ghcr.io/jwm-dev/aeviternity:$sha"
+./scripts/deploy.ps1 -Cluster $cluster -Revision $sha
+kubectl -n aeviternity get deployments,pods,svc,pvc
+kubectl -n aeviternity get configmap/aeviternity secret/redis-auth
+foreach ($d in 'redis','engine','aeviternity') {
+  kubectl -n aeviternity rollout status "deploy/$d" --timeout=150s
+}
 kubectl -n aeviternity port-forward --address 127.0.0.1 svc/aeviternity 18787:80
 ```
 
-Open [the observatory](http://127.0.0.1:18787/). The assignment uses a local ClusterIP service. Keep the port forward running. The write API is intended for a trusted local lab. The optional Terraform configuration in [infra](infra/) manages the lab resource quota.
+Open [the app](http://127.0.0.1:18787/), [liveness](http://127.0.0.1:18787/healthz), [readiness](http://127.0.0.1:18787/ready) and [current worker and tick](http://127.0.0.1:18787/api/status). Expect two API and two engine replicas, one Redis pod, two ClusterIP Services and a Bound claim. Stop the forward with Ctrl+C before the drills. Repeat the forward after any API pod replacement. A second shell needs the same cluster and KUBECONFIG assignments. Skip cluster creation on subsequent visits.
 
-## Local development and verification
+To deploy the newest published main image, set `$sha = git rev-parse HEAD` instead of the tested SHA. If a new push is building, wait for both jobs to succeed. The deployment script checks the Kind context, pulls the SHA, tags and loads the image into Kind, applies the namespace, and checks for redis-auth. If absent, [create-secret.ps1](scripts/create-secret.ps1) generates 32 random bytes and pipes the resource directly to kubectl. The [template](k8s/secret-template.yaml) documents the keys. Preserve the existing Secret on repeat deployments. Never commit generated values, kubeconfig or state files. The script renders `kubectl kustomize k8s`, substitutes the SHA for both application roles and applies the result. Applying raw manifests would switch back to the development tag.
 
-Use Node 24 and a disposable Redis 7 server. PowerShell commands below assume port 16384 is free.
+## Tests and container
+
+Local tests used Node 22.21.0, npm 10.9.4 and Redis 7.4.7. Actions runs Node 24.24.0. Use a free loopback port and a new disposable container name. Expect 24 passing tests. Without TEST_REDIS_ADDR the integration tests skip.
 
 ```powershell
-npm ci --ignore-scripts
-docker run -d --name aev-dev -p 127.0.0.1:16384:6379 redis:7.4.7-alpine
-$env:TEST_REDIS_ADDR = '127.0.0.1:16384'
-npm run lint
-npm test
-node -e "require('fs').writeFileSync('dist.html',require('./app/server').bundle())"
+npm.cmd ci --ignore-scripts
+docker run -d --name aev-check -p 127.0.0.1:16386:6379 redis:7.4.7-alpine
+docker exec aev-check redis-cli ping
+$env:TEST_REDIS_ADDR = '127.0.0.1:16386'
+npm.cmd run lint
+npm.cmd test
+docker build -t aeviternity:5.0.0 .
+docker run --rm aeviternity:5.0.0 node -p 'process.getuid()'
+docker rm -fv aev-check
+Remove-Item Env:TEST_REDIS_ADDR
+node -e "require('fs').writeFileSync('../Aeviternity-5.html',require('./app/server').bundle())"
 ```
 
-Open the generated HTML directly for a standalone universe. The file runs the same simulation in the browser, stores histories locally and advances only while open. For HTTP development set `REDIS_ADDR=127.0.0.1:16384` in two terminals and run `npm start` with `ROLE=worker` in one and `ROLE=api` in the other. Open http://127.0.0.1:8080/. Redis integration tests are skipped if TEST_REDIS_ADDR is absent.
+Open the generated file for standalone simulation. The browser saves histories on that device and runs only while open. With the cluster forward active, `node scripts/study.js > ../study.json` submits 80 worker jobs across 20 seeds, four treatments and at most 550 observations per run. Compare physical ages as well as observation counts.
 
-## What is computed
+## Failure and recovery drills
 
-- [Kernel](app/kernel.js) integrates the expanding background, evolves 32 representative clouds and follows the first suitable disk into one 96 × 64 catchment. Nearby clouds exchange ejecta. The rock budget constrains which worlds can form. The inlet contains tidal gradients, inherited responses, sediment, oxygen production and sinks, grazing, teaching, food exchange and a written record.
-- [Clock](app/clock.js) advances the same state through changes in scale. The predictor scores each tide before learning. Its maintenance decision compares projected wear with the cost of repair. Ship speeds are 0.005 c and signals propagate at c. Arrivals subdivide the next step. Each garden has its own stock, controller and failure history.
-- [Observation](app/record.js) derives received signals and fossil evidence from that state. The full model and the observation view are both available to the player. This is an observational constraint in the game, not access control.
-- [Renderer](app/web/) draws the continuous pixel-art shot. The browser replays the seed and committed inputs locally. The timeline has no authored dates for life, cities or spaceflight. Camera motion and pixel effects are illustrative.
+Use the disposable lab. Redis restarts temporarily withdraw readiness. The client makes fresh requests through the Service. Use the same shell as the cluster commands.
 
-**Scope of the model.** The hot boundary, approximate flat expansion and cooling supply the early clock. The simulated local stellar neighborhood, accelerated ecological samples, initial replicators, body plans and transition to settlement are conditional modeling choices. Seed 814 is a reference path. Seed 823 illustrates a frozen coast. The model does not infer probabilities of real life, consciousness or technological progress. Self-maintenance is observable behavior. Whether any machine has subjective experience remains open. The mantle is a metaphor for reciprocal maintenance in a finite network.
+```powershell
+kubectl apply -f k8s/client.yaml
+kubectl -n aeviternity wait --for=condition=Ready pod/observer --timeout=120s
+kubectl -n aeviternity get pvc
+$receipt = kubectl -n aeviternity exec observer -- curl -fsS -H 'Content-Type: application/json' -d '{"kind":"step"}' http://aeviternity/api/intervene | ConvertFrom-Json
+$id = $receipt.id
+Start-Sleep -Seconds 4
+kubectl -n aeviternity exec observer -- curl -fsS "http://aeviternity/api/receipts/$id"
+./scripts/availability.ps1 -Cluster $cluster
+kubectl -n aeviternity get pods -o wide
+kubectl -n aeviternity rollout restart deploy/redis
+kubectl -n aeviternity rollout status deploy/redis --timeout=120s
+kubectl -n aeviternity rollout status deploy/aeviternity --timeout=90s
+kubectl -n aeviternity get pods,pvc
+kubectl -n aeviternity exec observer -- curl -fsS "http://aeviternity/api/receipts/$id"
+kubectl -n aeviternity logs deploy/aeviternity --tail=12
+kubectl -n aeviternity describe pods -l app=aeviternity
+kubectl -n aeviternity get events --sort-by=.lastTimestamp
+kubectl -n aeviternity top pods
+```
 
-## Operations and experiments
+Compare receipt ID, tick and branch. Wait for a committed receipt before restarting Redis. Standard Kind has no Metrics API. When `top` reports it unavailable, use `docker exec "$cluster-control-plane" crictl stats`. Check Events for readiness failures and confirm endpoints return after Redis reconnects. If the PVC stays Pending, check the default StorageClass and Redis scheduling. A missing image usually means the commit has not published or the image was loaded into a different cluster.
 
-The two stateless APIs and two competing engines share one Redis instance with append-only persistence on a PVC. A lease token gates the state, input acknowledgements, checkpoint and receipts in one Lua commit. The v4 prefix keeps earlier data separate. The latest ten checkpoints per run accelerate historical reads. Earlier states replay from the input log. Runs stop at 4,096 observations or a modeled age over 35 billion years. The lab limits stored server histories to 28. A single Redis instance remains a failure domain.
+## Optional bonus · OpenTofu
 
-- Health and readiness are available at `/healthz` and `/ready`. Inspect `/api/status`, `/api/runs`, `/api/tape?branch=main`, `/api/state?branch=main&tick=100`, `/api/record` or `/api/csv`.
-- POST JSON to `/api/fork` with `{"fromBranch":"main","tick":100,"kind":"inlet"}` once that observation exists. POST `{"seed":823}` to `/api/new` for a separate run. POST requests to `/api/intervene` issue orders. Check `/api/receipts/{id}` for acknowledgements.
-- With the port forward active, run `node scripts/study.js > study.json`. The workers lease 300 jobs, covering 100 seeds in matched control, closed-inlet and scrambled-cue groups. A change is applied only when a living mat exists. The report compares the same observation count, which can correspond to different cosmic ages. The script retains all outcomes, including seeds where no treatment was possible.
-- CI runs lint, unit and Redis tests, builds the container and scans it with Trivy. On main, GitHub Actions publishes the scanned artifact to GHCR under the commit SHA. The Kind rollout is a separate local step. The course report, original screenshots and evidence are retained for the previously submitted v3 revision.
+[infra/main.tf](infra/main.tf) configures a namespace ResourceQuota for ten pods, two PVCs and 2 GiB of storage requests. This leaves room for two rolling deployments and the drill client while limiting accidental use of local disk. OpenTofu 1.13.9 and the locked Kubernetes provider 2.38.0 run locally. After deploying to the new lab, run the following once per new state directory.
+
+```powershell
+tofu -chdir=infra init
+tofu -chdir=infra validate
+tofu -chdir=infra plan "-out=lab.tfplan" "-var=kubeconfig=$env:KUBECONFIG" "-var=cluster=$cluster"
+tofu -chdir=infra apply lab.tfplan
+kubectl -n aeviternity describe resourcequota lab-budget
+```
+
+Keep the state local. If the quota already exists and you intentionally want to adopt it into empty state, run `tofu -chdir=infra import "-var=kubeconfig=$env:KUBECONFIG" "-var=cluster=$cluster" kubernetes_resource_quota_v1.budget aeviternity/lab-budget` before planning. Use separate state for each cluster.
+
+## Cleanup
+
+For the disposable lab only, remove the quota first if installed. Deleting Kind deletes its local volumes and histories.
+
+```powershell
+tofu -chdir=infra destroy "-var=kubeconfig=$env:KUBECONFIG" "-var=cluster=$cluster"
+kind delete cluster --name $cluster
+Remove-Item Env:KUBECONFIG
+```
+
+## Model boundaries
+
+[Expansion and photon travel](app/core.js) use a flat cosmological approximation. The early plasma is an extrapolation. The [stellar model](app/cosmos.js) follows 36 clouds and resolves four disks. [Life](app/biosphere.js) depends on a conditional origin model, finite inputs, competition and oxygen sinks. [Society](app/society.js) samples encounters and technological change. An animal's plan and a machine's self-maintenance are observable behaviors. Subjective experience remains unresolved.
+
+Each [representative disk](app/galaxy.js) samples 192 stellar groups. Transport time limits settlement. Main-sequence exhaustion ends a site's support in this simplified model. [Distant regions](app/mantle.js) use a coarse formation hypothesis and delayed measurements. They do not repeat the detailed surface simulation. The reference history illustrates a possibility. Neither its probability nor the frequency of inhabited regions is an empirical prediction. The HTTP write API is intended for a trusted local lab.
